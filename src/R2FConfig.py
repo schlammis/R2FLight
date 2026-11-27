@@ -12,21 +12,48 @@ class CFG:
             'SETTLE': 0.1,
             'SAVERAW': 0,
             'V2ANG': 90.0,
-            'V1AMP': 5.9,
-            'V1ANG': 0.0,
+            # separate centers for the two switch states -- straight and
+            # cross don't necessarily null at the same V1 (see the 11/24
+            # "two V1 centers" discussion), so each is nulled independently
+            'V1AMP_STRAIGHT': 5.9,
+            'V1ANG_STRAIGHT': 0.0,
+            'V1AMP_CROSS': 5.9,
+            'V1ANG_CROSS': 0.0,
             'AUTOV1': 0,
             'AUTOTZA': 1,
             'REFPRESET': '100 pF',
-            'DUTPRESET': '1 MOhm'}
+            'DUTPRESET': '1 MOhm',
+            'V2AMPSTART': 5.0,
+            'V1AMPMAX': 6.0,
+            'MODDEPTH': 0.012}
 
     def __init__(self):
         self.fname = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'R2FLight.ini')
         self.cp = cp.ConfigParser()
         self.cp.read(self.fname)
-    
+        # keys actually present in the ini file at load time, before any
+        # getxxxkey() call below silently auto-fills a missing one from
+        # CFG.std -- lets callers distinguish "the user put this in the ini
+        # themselves" from "this is just today's auto-filled default"
+        # (see R2FLight.pyw's V1AMPMAX auto-default-on-preset-change logic)
+        self._explicit_keys = set(self.cp[CFG.k1].keys()) if CFG.k1 in self.cp else set()
+
+    def was_explicitly_set(self, k2):
+        return self.cp.optionxform(k2) in self._explicit_keys
+
+    def mark_explicit(self, k2):
+        """Record k2 as user-set from now on (this session onward), e.g.
+        after a manual config-tab edit -- see was_explicitly_set."""
+        self._explicit_keys.add(self.cp.optionxform(k2))
+
     def save(self):
         with open( self.fname, 'w') as configfile:
-            self.cp.write(configfile)            
+            self.cp.write(configfile)
+
+    def save_copy(self, path):
+        """Write the current config to path, e.g. a per-run snapshot file."""
+        with open(path, 'w') as configfile:
+            self.cp.write(configfile)
 
     def getintkey(self,k2):
         if CFG.k1 in self.cp:

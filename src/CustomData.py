@@ -99,6 +99,7 @@ class NPoints:
 
         self.Res = {
             'fsig': self.cfg.fsig,
+            'fsig_fit': self.cfg.fsig,  # overwritten by precalc() once real data exists
             'ratio': self.cfg.ratio,
             'fsamp': self.cfg.fsamp,
             'Nhars': self.cfg.Nhars,
@@ -109,8 +110,13 @@ class NPoints:
             # since Yref is only ever used as a plain complex divisor
             'Yref' : (2*np.pi*self.cfg.fsig*self.cfg.ref_value*1j if self.cfg.ref_type == 'C'
                       else 1.0/self.cfg.ref_value),
+            # only _calc_with_modulation (the straight/cross split) can
+            # compute this; left at 1+0j (no gain mismatch) when running
+            # without modulation, since there's no second switch state to
+            # compare against.
+            'g12': complex(1.0, 0.0),
             'ts': min(self.ats)
-        }        
+        }
         self.Res['ts']= min(self.ats)      
 
     def setPoint(self,i,ch1,ch2,ch3,ch4,V1c,V2c,ts):
@@ -134,6 +140,12 @@ class NPoints:
                 self.raw8[i,j] =  self.Data[i].Data[j].Vc*cf
             self.ctrl[i,0] =self.Data[i].V1c
             self.ctrl[i,1] =self.Data[i].V2c
+        # Fitted frequency (R2FLightAux.get_f's best_fsig, found per-point
+        # from channel 0's own data -- see FourChannels/SampleData.findf),
+        # averaged over the cycle. Res['fsig'] stays the nominal/commanded
+        # value throughout -- it's still needed as get_f's search-bracket
+        # guess for the next point (setPoint above).
+        self.Res['fsig_fit'] = np.mean([self.Data[i].Data[0].fmin for i in range(self.N)])
         # First half of the points is one full ellipse in switch position A,
         # second half is a full ellipse in switch position B (same angle
         # sequence in both halves).
@@ -195,7 +207,22 @@ class NPoints:
         self.Res['mratio1A'] = mratio1A
         self.Res['mratio1B'] = mratio1B
         self.Res['mgain1']  = 0.5*(mgain1A + mgain1B)
-        self.Res['mratio1'] = 0.5*(mratio1A + mratio1B)
+        # Paper Eq. (geom_mean): W = sqrt(Ws*Wc) -- the geometric mean, not
+        # the arithmetic mean, is what makes the unknown per-channel gains
+        # g1/g2 cancel exactly (g12*g21=1). sqrt() of a complex number has
+        # two branches; pick whichever is closer to the arithmetic mean,
+        # since Ws and Wc are both close to the true W (g12 differs from 1
+        # by only ~1e-5), so the arithmetic mean reliably picks the right side.
+        cand = np.sqrt(mratio1A * mratio1B)
+        amean = 0.5*(mratio1A + mratio1B)
+        if abs(cand - amean) > abs(-cand - amean):
+            cand = -cand
+        self.Res['mratio1'] = cand
+        # Paper Eq. (geom_ratio): the same data also gives the relative
+        # channel gain g12=g1/g2 for free, as a continuous diagnostic.
+        # g12 is close to 1 (not close to -1), so sqrt()'s principal branch
+        # is already the right one here -- no branch correction needed.
+        self.Res['g12'] = np.sqrt(mratio1B / mratio1A)
         # mratio1 = Yref*Z_DUT directly (see derivation), so Z_DUT is just
         # mratio1/Yref -- and it's genuinely complex now, not just R.
         self._set_impedance_results(self.Res['mratio1'] / self.Res['Yref'])

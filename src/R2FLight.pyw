@@ -1,12 +1,16 @@
 import os,sys
+import re
 import traceback
 import ctypes
 import datetime
 import time
 
+import pyvisa
+
 import mplwidget
 import numpy as np
 from matplotlib.colors import to_rgb
+from matplotlib.lines import Line2D
 import spectral3
 from Meas3 import Meas
 import CustomData
@@ -44,6 +48,7 @@ from PyQt5.QtWidgets import (
     QTextEdit,
     QLineEdit,
     QComboBox,
+    QInputDialog,
 )
 
 
@@ -56,12 +61,106 @@ class MainWindow(QMainWindow):
     # on the UI, V5 = 10 Mohm -- V6/x100,000 is deliberately never auto-selected)
     _TZA_AUTOSTEP_THRESHOLD = 0.3
     _TZA_AUTOSTEP_MAXGAIN = 5
+    # floor on the per-cycle modulation-depth shrink factor (see onNewData's
+    # auto-TZA block) -- never cut MODDEPTH by more than half in one step,
+    # even if the exact factor needed to fit the next gain step is smaller.
+    # An unbounded one-shot cut can crater the dither amplitude (seen once:
+    # an 8x cut in a single step) badly enough that the eta1/eta3 regression
+    # "adjust V1" depends on becomes noise-dominated and never converges --
+    # capping it forces a gradual descent across several cycles instead.
+    _MODDEPTH_SHRINK_FLOOR = 0.5
+    # minimum ratio of the ellipse's actual spread in V3 to the fit
+    # uncertainty of a single point's V3 phasor -- see onNewData's
+    # auto-TZA block, which grows MODDEPTH back up (capped at the same
+    # factor as _MODDEPTH_SHRINK_FLOOR, just inverted) whenever the
+    # modulation falls below this multiple of the noise floor
+    _MODDEPTH_MIN_SNR = 5.0
+    # "adjust V1 (null eta3)" damping: only move this fraction of the way
+    # from the current V1 to the freshly self-calibrated target each cycle,
+    # instead of jumping straight there. Observed 11/24: with a full
+    # one-step jump, V1 (hence V3/beta) didn't settle -- it walked steadily
+    # in one direction over ~3-4 minutes until V3 hit the ADC rail and
+    # overflowed, recovered, and repeated. A damped update still converges
+    # to the same null (it's just a slower approach to the same fixed
+    # point) but can't overshoot it in one step. 0.3 (first try) slowed the
+    # walk-to-overflow from ~250s to ~560s but didn't stop it -- tightened
+    # further here. That heavy damping was needed because the fit itself
+    # was unreliable (ill-conditioned, see _V1_PROBE_SIZE_FRAC below) --
+    # now that the probe keeps it well-conditioned, a more decisive
+    # correction is safe again; loosened back up.
+    _V1_ADJUST_DAMPING = 0.4
+    # number of recent (V1, eta3_mean) cycles "adjust V1" fits through to
+    # find the null, instead of deriving the correction from a single
+    # cycle's eta1/mratio1 self-calibration -- see onNewData. The fit has
+    # 6 real unknowns (see _fit_v1_history_2d), so this needs to be
+    # comfortably more than that to stay well-conditioned.
+    _V1_HISTORY_LEN = 10
+    # "adjust V1" exploration probe: a pure gradient-following correction
+    # only ever moves V1 toward wherever the current fit says the null is,
+    # so cycle after cycle V1 just slides along whatever direction the
+    # correction points -- it never has a reason to move perpendicular to
+    # that. Confirmed 11/24: the v1fit tab's history points fell almost
+    # exactly on a single line, so the 2x2 fit had essentially no
+    # information about the perpendicular direction (a long, poorly-
+    # conditioned valley instead of a well-pinned bowl). Adding a small,
+    # steadily-rotating offset on top of each cycle's correction forces
+    # real 2D coverage over time instead. _V1_PROBE_SIZE_FRAC is relative
+    # to MODDEPTH (comparable to the ellipse's own dither, so it's not
+    # adding materially more noise than the measurement already tolerates);
+    # _V1_PROBE_ANGLE_STEP advances far enough each cycle to avoid falling
+    # into a short repeating pattern.
+    _V1_PROBE_SIZE_FRAC = 0.5
+    _V1_PROBE_ANGLE_STEP = 100 / 180 * np.pi
+    # the probe above is a FIXED size, so left alone it orbits the true
+    # null forever at ~_V1_PROBE_SIZE_FRAC*MODDEPTH and never actually
+    # settles there -- that's deliberate while conditioning is still
+    # uncertain, but once a state has been exploring for a while there's
+    # no need to keep probing at full strength. Each state's own probe
+    # scale decays multiplicatively every cycle, down to a floor (never
+    # fully to zero -- some ongoing exploration still protects against the
+    # fit drifting back into a degenerate line), and resets to 1.0 whenever
+    # its history resets (gain/moddepth change, or a new Start), since a
+    # new regime needs fresh exploration.
+    _V1_PROBE_DECAY = 0.95
+    _V1_PROBE_MIN_FRAC = 0.1
+    # absolute lower bound on MODDEPTH, enforced both on manual config-tab
+    # edits and as the per-run auto-shrink floor (see _on_start_clicked) --
+    # below this the dither is too small for the eta1/eta3 regression to see
+    # over noise (confirmed 11/24: stuck at 0.00024 V -- 50x below this --
+    # produced a degenerate, near-1D eta3 scatter and a wildly noisy fit)
+    _MODDEPTH_ABS_MIN = 0.1 * R2FConfig.CFG.std['MODDEPTH']
+    # upper bound on MODDEPTH, scaled to how large V1 itself currently is.
+    # 0.012 V (the default) is a sensible dither when V1 is several volts,
+    # as in the 11/24 run -- but the same absolute dither would be a much
+    # larger, proportionally riskier swing once V1 drops below ~1 V, so use
+    # a 10x smaller ceiling down there (see _moddepth_ceiling()).
+    _MODDEPTH_CEIL_HIGH = 0.012
+    _MODDEPTH_CEIL_LOW = 0.0012
+    _MODDEPTH_CEIL_VTHRESH = 1.0
+    # how many consecutive cycles must have a stable TZA gain and a
+    # well-centered (zero-straddling) ellipse before run*.dat/raw*.dat start
+    # recording -- keeps the gain-hunting/servo burn-in out of the saved files
+    _SETTLE_CYCLES_REQUIRED = 3
 
     # gain to start every program run at, regardless of what was left over
     # in the ini from the previous session -- the bridge needs to be roughly
     # balanced before it's safe to run at higher gain, so always start low
     # (V3 = 100 kOhm) and let auto-step/the operator raise it from there
     _TZA_STARTUP_GAIN = 3
+
+    # V2's starting amplitude and the |V1| ceiling used by the
+    # balance-estimate loop are both hardware-range-dependent (tied to the
+    # DVM's ACQ3:VOLT input range on channels 101/102) -- persisted in
+    # R2FLight.ini (V2AMPSTART/V1AMPMAX) rather than hardcoded here, so they
+    # can be retuned without a code change (see _compute_balance_v1v2())
+
+    # default V1AMPMAX applied whenever the REF/DUT dropdown changes --
+    # but only if the user hasn't already put their own V1AMPMAX in
+    # R2FLight.ini (see CFG.was_explicitly_set and _apply_v1ampmax_default):
+    # a fresh ini should pick up 6.2 V for whatever REF/DUT is chosen, but
+    # once someone has hand-tuned it for their hardware, preset changes must
+    # never silently clobber that again
+    _V1AMPMAX_PRESET_DEFAULT = 6.2
 
     def __init__(self, mutex):
         super().__init__()
@@ -92,11 +191,40 @@ class MainWindow(QMainWindow):
         self.Npts = self.cfg.getintkey('NPTS')  # number of points in one full ellipse sweep (one switch position)
         self.fsig = self.cfg.getfloatkey('FSIG')
         self.v2ang = self.cfg.getfloatkey('V2ANG')  # V2 phase relative to V1, degrees (90 = pure quadrature)
-        self.v1amp = self.cfg.getfloatkey('V1AMP')  # V1 mean amplitude, volts
-        self.v1ang = self.cfg.getfloatkey('V1ANG')  # V1 mean phase, degrees
-        self.v2amp = 6.0  # V2 amplitude, volts -- recomputed at Start by _compute_balance_v1v2()
+        # separate V1 centers for the two switch states -- see the 11/24
+        # "two V1 centers" discussion; each is independently nulled in
+        # onNewData against its own switch state's eta3
+        self.v1amp_straight = self.cfg.getfloatkey('V1AMP_STRAIGHT')  # volts
+        self.v1ang_straight = self.cfg.getfloatkey('V1ANG_STRAIGHT')  # degrees
+        self.v1amp_cross = self.cfg.getfloatkey('V1AMP_CROSS')
+        self.v1ang_cross = self.cfg.getfloatkey('V1ANG_CROSS')
+        self.v2amp = self.cfg.getfloatkey('V2AMPSTART')  # recomputed at Start by _compute_balance_v1v2()
         self.mytext = []
         self.mytextmaxlen = 1000
+        self._pending_log_lines = []  # myprint() lines not yet written, if the .LOG file was locked
+        self._settle_count = 0  # consecutive stable/well-centered cycles seen so far -- see _SETTLE_CYCLES_REQUIRED
+        self._moddepth_floor = 0.0  # never auto-shrink MODDEPTH below this -- set at Start, see _on_start_clicked
+        # "adjust V1" windowed-fit history: straight and cross are nulled
+        # independently (each against its own V1 center), since they
+        # aren't guaranteed to agree on where the null actually is -- see
+        # the 11/24 "two V1 centers" discussion, onNewData, and plotv1fit.
+        # Both share one reset trigger (gain/moddepth changes the
+        # V1->eta3_mean relationship itself for both states at once).
+        self._v1_hist_V1_straight = []
+        self._v1_hist_E3_straight = []
+        self._v1_hist_V1_cross = []
+        self._v1_hist_E3_cross = []
+        self._v1_hist_key = None
+        self._v1_fit_result_straight = None
+        self._v1_fit_result_cross = None
+        # exploration probe angles (see _V1_PROBE_SIZE_FRAC) -- opposite
+        # phase between the two states, advanced each cycle in onNewData
+        self._v1_probe_angle_straight = 0.0
+        self._v1_probe_angle_cross = np.pi
+        # probe scale (see _V1_PROBE_DECAY) -- decays from 1.0 toward
+        # _V1_PROBE_MIN_FRAC as each state keeps exploring
+        self._v1_probe_scale_straight = 1.0
+        self._v1_probe_scale_cross = 1.0
 
         dummy_config = CustomData.NPointsConfig(1000, 800000, Nhars=self.cfg.getintkey('NHARS'))
         self.rData   = CustomData.NPoints(dummy_config)
@@ -104,18 +232,7 @@ class MainWindow(QMainWindow):
         self.allData = CustomData.DAQBuffer(1000, cols=12)
 
         self.t0 = time.time()
-        tnow = time.localtime(self.t0)
-        # self.monthdir: where the .LOG file lives (one file per day, but
-        # not nested into a day subfolder -- easier to find/tail across a
-        # whole month). self.yyyymmdir: where run*.dat/raw*.dat/etc. go,
-        # nested per-day since there can be many of them.
-        self.monthdir = os.path.join(r'c:\DATA\R2F', time.strftime('%Y%m', tnow))
-        if not os.path.isdir(self.monthdir):
-            os.mkdir(self.monthdir)
-        bd = os.path.join(self.monthdir, time.strftime('%Y%m%d', tnow))
-        if not os.path.isdir(bd):
-            os.mkdir(bd)
-        self.yyyymmdir = bd
+        self._refresh_date_dirs()
         # self.fn/self.rawfn are created by _create_run_files(), called when
         # the user clicks Start -- not here, so the filename timestamp
         # reflects when the measurement actually began, not program launch
@@ -162,6 +279,14 @@ class MainWindow(QMainWindow):
             for j in range(2):
                 self.resultplots[i, j] = mplwidget.MplWidget(rightax=False)
                 self.resultplots[i, j].setfmt("%.0f", "%.6f")
+
+        # "adjust V1" windowed-fit diagnostic -- only the top row is used
+        # (Real, Imaginary); see plotv1fit
+        self.v1fitplots = np.empty((2, 2), dtype=object)
+        for i in range(2):
+            for j in range(2):
+                self.v1fitplots[i, j] = mplwidget.MplWidget(rightax=False)
+                self.v1fitplots[i, j].setfmt("%.5f", "%.6f")
 
         self.output = QTextEdit(self)
         self.output.resize(540, 200)
@@ -229,7 +354,7 @@ class MainWindow(QMainWindow):
         self.laa = QLabel()
         self._update_angle_label()
         vlayout.addWidget(self.laa)
-        vlayout.addWidget(QLabel('current V1 (mean):'))
+        vlayout.addWidget(QLabel('current V1 (straight / cross):'))
         self.lav = QLabel()
         self._update_v1amp_label()
         vlayout.addWidget(self.lav)
@@ -339,10 +464,17 @@ class MainWindow(QMainWindow):
         return self.v2amp*np.exp(1j*np.deg2rad(self.v2ang))
 
     def _update_v1amp_label(self):
-        V1c = self.v1amp*np.exp(1j*np.deg2rad(self.v1ang))
-        self.lav.setText(f'{V1c.real:+8.4f}{V1c.imag:+8.4f}j   ({self.v1amp:8.4f} V, {self.v1ang:8.4f} deg)')
-        self.cfg.setfloatkey('V1AMP', self.v1amp)
-        self.cfg.setfloatkey('V1ANG', self.v1ang)
+        V1c_straight = self.v1amp_straight*np.exp(1j*np.deg2rad(self.v1ang_straight))
+        V1c_cross = self.v1amp_cross*np.exp(1j*np.deg2rad(self.v1ang_cross))
+        self.lav.setText(
+            f'straight: {V1c_straight.real:+8.4f}{V1c_straight.imag:+8.4f}j '
+            f'({self.v1amp_straight:8.4f} V, {self.v1ang_straight:8.4f} deg)\n'
+            f'cross:    {V1c_cross.real:+8.4f}{V1c_cross.imag:+8.4f}j '
+            f'({self.v1amp_cross:8.4f} V, {self.v1ang_cross:8.4f} deg)')
+        self.cfg.setfloatkey('V1AMP_STRAIGHT', self.v1amp_straight)
+        self.cfg.setfloatkey('V1ANG_STRAIGHT', self.v1ang_straight)
+        self.cfg.setfloatkey('V1AMP_CROSS', self.v1amp_cross)
+        self.cfg.setfloatkey('V1ANG_CROSS', self.v1ang_cross)
 
     # keys whose value must come from CustomData.IMPEDANCE_PRESETS -- edited
     # here as free text too (this tab is a raw ini editor), so guard against
@@ -396,6 +528,7 @@ class MainWindow(QMainWindow):
                                  f'{list(CustomData.IMPEDANCE_PRESETS)}, not saved')
                     continue
                 self.cfg.setstrkey(key, text)
+                self.cfg.mark_explicit(key)
                 edit.setText(text)
                 continue
 
@@ -406,9 +539,28 @@ class MainWindow(QMainWindow):
                 self.myprint(f'Config: "{key}" must be {what}, not saved')
                 continue
             if kind == 'float':
+                if key == 'MODDEPTH':
+                    old_val = self.cfg.getfloatkey('MODDEPTH')
+                    if val < self._MODDEPTH_ABS_MIN:
+                        self.myprint(f'Config: MODDEPTH {val:g} V is below the minimum useful dither '
+                                     f'({self._MODDEPTH_ABS_MIN:.5f} V) -- clamped up instead')
+                        val = self._MODDEPTH_ABS_MIN
+                    ceiling = self._moddepth_ceiling()
+                    if val > ceiling:
+                        self.myprint(f'Config: MODDEPTH {val:g} V exceeds the {ceiling:.5f} V ceiling for '
+                                     f'the current V1 amplitude -- clamped down instead')
+                        val = ceiling
+                    # the signal generator is only ever sent SOUR1:VOLT to 4
+                    # decimals (see Meas3.prepForMeas), so finer precision
+                    # here is meaningless
+                    val = round(val, 4)
+                    if val != old_val:
+                        self.myprint(f'MODDEPTH manually changed from {old_val:.5f} V to '
+                                     f'{val:.5f} V (config tab)')
                 self.cfg.setfloatkey(key, val)
             else:
                 self.cfg.setintkey(key, val)
+            self.cfg.mark_explicit(key)
             edit.setText(str(val))
         self.myprint('Config saved to R2FLight.ini')
 
@@ -420,7 +572,7 @@ class MainWindow(QMainWindow):
         self.rData = MyData
         self._fit_is_current = True
         prefactor, alpha_ppm, beta_ppm = self._ratio_prefactor_and_deviation(self.rData.Res["Z"])
-        line = [self.rData.Res["ts"], self.rData.Res["fsig"],
+        line = [self.rData.Res["ts"], self.rData.Res["fsig_fit"],
                 np.real(self.rData.Res["mratio1"]), np.imag(self.rData.Res["mratio1"]),
                 self.rData.Res["R"], self.rData.Res["tau"],
                 np.real(self.rData.Res["Z"]), np.imag(self.rData.Res["Z"]),
@@ -431,25 +583,54 @@ class MainWindow(QMainWindow):
         self._update_angle_label()  # v2ang is frozen (from ini) -- just a readout, never reassigned
 
         if self.cbAutoV1.isChecked():
-            # eta3_mean=0 is reached where eta1_mean = -mratio1 (see
-            # derivation), but eta1 isn't exactly V1/V2 -- there's a real,
-            # non-unity gain somewhere in the V1 path (this is why eta1's
-            # magnitude was never quite the "expected" value, way back at
-            # the start of this project). A one-shot "V1 = -V2*mratio1"
-            # jump assumes that gain is 1: if it isn't, it lands on a
-            # systematically offset point and can never correct further,
-            # since mratio1 doesn't depend on V1 at all -- the one-shot
-            # target never changes no matter how wrong the last jump was.
-            # Self-calibrate instead: use how far the *previous* V1 (still
-            # in self.v1amp/v1ang at this point) actually landed to scale
-            # the *next* one, which converges to the true null regardless
-            # of what that gain factor is.
-            eta1_target   = -self.rData.Res["mratio1"]
-            eta1_observed = 0.5*(np.mean(self.rData.eta1A) + np.mean(self.rData.eta1B))
-            V1_old = self.v1amp*np.exp(1j*np.deg2rad(self.v1ang))
-            V1_target = V1_old * (eta1_target/eta1_observed)
-            self.v1amp = np.abs(V1_target)
-            self.v1ang = np.degrees(np.angle(V1_target))
+            # Straight and cross are nulled independently, each against its
+            # own V1 center -- see the 11/24 "two V1 centers" discussion:
+            # the two switch states aren't guaranteed to agree on where V1
+            # should sit (confirmed in the log -- straight/cross eta3 means
+            # sometimes differed in sign, not just magnitude), so forcing
+            # one shared, averaged correction was chasing a moving
+            # compromise that never settled. Each state directly models its
+            # own eta3_mean as a function of its own V1, fit from the last
+            # _V1_HISTORY_LEN real observations (see
+            # _fit_v1_history_2d/_adjust_v1_state), and solves for where
+            # that fit crosses zero.
+            cur_gain = self.cfg.getintkey('TZAGAIN')
+            cur_moddepth = self.cfg.getfloatkey('MODDEPTH')
+            hist_key = (cur_gain, cur_moddepth)
+            if hist_key != self._v1_hist_key:
+                # gain/moddepth changes the V1->eta3_mean relationship
+                # itself (for both states at once) -- old history points
+                # from before the change would corrupt the fit
+                self._v1_hist_V1_straight = []
+                self._v1_hist_E3_straight = []
+                self._v1_hist_V1_cross = []
+                self._v1_hist_E3_cross = []
+                self._v1_hist_key = hist_key
+                # a new regime needs fresh exploration -- don't start it
+                # already faded from whatever the previous regime decayed to
+                self._v1_probe_scale_straight = 1.0
+                self._v1_probe_scale_cross = 1.0
+
+            probe_size = self._V1_PROBE_SIZE_FRAC * self.cfg.getfloatkey('MODDEPTH')
+            probe_straight = probe_size * self._v1_probe_scale_straight * np.exp(1j * self._v1_probe_angle_straight)
+            probe_cross = probe_size * self._v1_probe_scale_cross * np.exp(1j * self._v1_probe_angle_cross)
+            self._v1_probe_angle_straight += self._V1_PROBE_ANGLE_STEP
+            self._v1_probe_angle_cross += self._V1_PROBE_ANGLE_STEP
+            self._v1_probe_scale_straight = max(self._v1_probe_scale_straight * self._V1_PROBE_DECAY,
+                                                 self._V1_PROBE_MIN_FRAC)
+            self._v1_probe_scale_cross = max(self._v1_probe_scale_cross * self._V1_PROBE_DECAY,
+                                              self._V1_PROBE_MIN_FRAC)
+
+            self._v1_fit_result_straight, self.v1amp_straight, self.v1ang_straight = \
+                self._adjust_v1_state(self._v1_hist_V1_straight, self._v1_hist_E3_straight,
+                                       self.v1amp_straight, self.v1ang_straight,
+                                       np.mean(self.rData.eta3A), np.mean(self.rData.eta1A),
+                                       self.rData.Res.get("mratio1A"), probe_straight)
+            self._v1_fit_result_cross, self.v1amp_cross, self.v1ang_cross = \
+                self._adjust_v1_state(self._v1_hist_V1_cross, self._v1_hist_E3_cross,
+                                       self.v1amp_cross, self.v1ang_cross,
+                                       np.mean(self.rData.eta3B), np.mean(self.rData.eta1B),
+                                       self.rData.Res.get("mratio1B"), probe_cross)
         self._update_v1amp_label()
 
         # gain in effect for the cycle just completed -- captured before any
@@ -457,12 +638,52 @@ class MainWindow(QMainWindow):
         # data was actually taken at, not a gain bumped after the fact
         tza_gain = self.cfg.getintkey('TZAGAIN')
 
+        # centered on the ellipse's own mean -- the part that actually
+        # carries the eta3 modulation signal, not inflated by whatever DC
+        # offset "adjust V1 (null eta3)" hasn't fully nulled out yet
+        v3 = self.rData.raw8[:, 2]
+        v3_fluct = np.abs(v3 - np.mean(v3))
+        v3_fluct_peak = np.max(v3_fluct)
+
+        moddepth_before = self.cfg.getfloatkey('MODDEPTH')
         if self.cbAutoTZA.isChecked() and self.tza is not None:
-            v3 = self.rData.raw8[:, 2]
-            # centered on the ellipse's own mean -- the part that actually
-            # carries the eta3 modulation signal, not inflated by whatever
-            # DC offset "adjust V1 (null eta3)" hasn't fully nulled out yet
-            v3_fluct = np.abs(v3 - np.mean(v3))
+            # Make sure the modulation is still statistically meaningful
+            # before anything else: compare its actual spread in V3 against
+            # the fit uncertainty of a single point's V3 phasor, propagated
+            # from fit_sine_cplx's raw-sample residual noise through the
+            # N-sample amplitude fit (Var(amplitude) ~ 2*sigma^2/N for an
+            # unweighted cos+sin fit -- an approximation that ignores the
+            # Hann window's ~1.5x efficiency loss, but the right order of
+            # magnitude for this check). If the ellipse's spread is less
+            # than _MODDEPTH_MIN_SNR times that noise floor, the eta1/eta3
+            # regression can't see the modulation over the noise -- this is
+            # exactly what produced the near-1D eta3 scatter and wildly
+            # unstable fit diagnosed on 11/24. Grow MODDEPTH back up here,
+            # regardless of the gain/headroom considerations below; if that
+            # overshoots and risks saturating V3, the existing overflow
+            # protection in Meas3.getvals() just drops gain a notch next
+            # cycle, which is a safe, self-correcting outcome.
+            v3_err_pt = np.mean([d.Data[2].c2 * np.sqrt(2.0 / len(d.Data[2].data))
+                                  for d in self.rData.Data])
+            if v3_err_pt > 0 and v3_fluct_peak < self._MODDEPTH_MIN_SNR * v3_err_pt:
+                grow = min(self._MODDEPTH_MIN_SNR * v3_err_pt / v3_fluct_peak,
+                           1.0 / self._MODDEPTH_SHRINK_FLOOR)
+                ceiling = self._moddepth_ceiling()
+                new_moddepth = min(moddepth_before * grow, ceiling)
+                self.myprint(f'V3 modulation ({v3_fluct_peak:.3g} V) is below '
+                              f'{self._MODDEPTH_MIN_SNR:g}x the single-point fit noise '
+                              f'({v3_err_pt:.3g} V) -- the eta1/eta3 regression is noise-starved; '
+                              f'increasing modulation depth from {moddepth_before:.5f} V to '
+                              f'{new_moddepth:.5f} V'
+                              + (f' (capped at {ceiling:.5f} V for the current V1 amplitude)'
+                                 if moddepth_before * grow > ceiling else ''))
+                self._set_moddepth(new_moddepth)
+                # moddepth_before deliberately left at the pre-growth value:
+                # it's what the just-acquired v3/v3_fluct data below actually
+                # reflects, and moddepth_changed (further down) needs it to
+                # still differ from the new ini value to reset the settle
+                # gate for this cycle.
+
             # raw peak (offset + fluctuation) -- what actually risks the DVM
             # rail once gain goes up, regardless of how well-centered it is
             v3_peak = np.max(np.abs(v3))
@@ -472,44 +693,96 @@ class MainWindow(QMainWindow):
                                   f'points -- auto-increasing TZA gain')
                     self._apply_tza_gain(tza_gain + 1)
                 else:
-                    self.myprint(f'V3 fluctuation is small but its raw peak ({v3_peak:.4g} V, likely a '
-                                  f'not-yet-centered offset) would exceed {self._TZA_AUTOSTEP_THRESHOLD:g} V '
-                                  f'after the next gain step -- holding TZA gain until it centers further')
+                    # Peak headroom check failed -- bumping gain now would
+                    # push V3 over threshold. Only the fluctuating part of
+                    # V3 (v3_fluct) scales with modulation depth; the DC
+                    # offset part doesn't (that's "adjust V1"'s job to null
+                    # out). So: if fluctuation is a meaningful share of the
+                    # peak, shrink the ellipse just enough that the next
+                    # gain step (10x) would land at ~80% of threshold, to
+                    # unblock reaching a higher gain. If the peak is mostly
+                    # offset instead, shrinking modulation depth can't help
+                    # -- hold gain and wait for the offset to converge, as
+                    # before.
+                    v3_offset = abs(np.mean(v3))
+                    headroom = 0.8 * self._TZA_AUTOSTEP_THRESHOLD / 10 - v3_offset
+                    if headroom > 0 and v3_fluct_peak > 0.1 * v3_peak:
+                        k = min(headroom / v3_fluct_peak, 1.0)
+                        k = max(k, self._MODDEPTH_SHRINK_FLOOR)
+                        new_moddepth = max(moddepth_before * k, self._moddepth_floor)
+                        if new_moddepth < moddepth_before * 0.99:
+                            self.myprint(f'V3 raw peak ({v3_peak:.4g} V) would exceed '
+                                          f'{self._TZA_AUTOSTEP_THRESHOLD:g} V after the next gain step -- '
+                                          f'reducing modulation depth (major axis) from '
+                                          f'{moddepth_before:.5f} V to {new_moddepth:.5f} V '
+                                          f'to allow a higher TZA gain next cycle')
+                            self._set_moddepth(new_moddepth)
+                        else:
+                            self.myprint(f'V3 raw peak ({v3_peak:.4g} V) would exceed '
+                                          f'{self._TZA_AUTOSTEP_THRESHOLD:g} V after the next gain step, but '
+                                          f'modulation depth is already at its floor ({self._moddepth_floor:.5f} V) '
+                                          f'-- holding TZA gain')
+                    else:
+                        self.myprint(f'V3 fluctuation is small but its raw peak ({v3_peak:.4g} V, likely a '
+                                      f'not-yet-centered offset) would exceed {self._TZA_AUTOSTEP_THRESHOLD:g} V '
+                                      f'after the next gain step -- holding TZA gain until it centers further')
 
         self.allData.add_point(line)
 
-        try:
-            with self._open_with_retry(os.path.join(self.yyyymmdir, self.fn), "a") as file:
-                oline = ''.join(f'{item:18.8f} ' for item in line) + '\n'
-                file.write(oline)
-        except PermissionError as e:
-            # a locked file (antivirus/backup scan, etc.) shouldn't be able
-            # to take down an unattended run -- skip this line and keep
-            # measuring rather than crashing the whole app
-            self.myprint(f'WARNING: could not write to {self.fn} ({e}) -- skipping this line')
+        # "Settled" = TZA gain and modulation depth didn't just change AND
+        # the ellipse straddles zero (its spread around the mean reaches
+        # past the mean's own offset from zero) rather than sitting off to
+        # one side -- burn-in (gain-hunting, moddepth-shrinking, "adjust V1"
+        # still converging) fails one or more of these, so run*.dat/raw*.dat
+        # skip it until several cycles in a row look good.
+        gain_changed = self.cfg.getintkey('TZAGAIN') != tza_gain
+        moddepth_changed = self.cfg.getfloatkey('MODDEPTH') != moddepth_before
+        null_good = np.mean(v3).__abs__() < np.max(v3_fluct)
+        if gain_changed or moddepth_changed or not null_good:
+            self._settle_count = 0
+        else:
+            self._settle_count += 1
+        settled = self._settle_count >= self._SETTLE_CYCLES_REQUIRED
+        if settled and self._settle_count == self._SETTLE_CYCLES_REQUIRED:
+            self.myprint('Bridge settled (TZA gain stable, ellipse well-centered) -- '
+                          'now recording to run/raw files')
 
-        # every individual point of the ellipse (both switch states, not
-        # switch-averaged), tagged with which switch state it was taken in
-        n = len(self.rData.ats)
-        switch = (np.arange(n) >= n // 2).astype(float)  # 0 = straight, 1 = cross
-        dat = np.vstack((
-            self.rData.ats,
-            np.ones(n) * self.rData.Res["fsig"],
-            switch,
-            np.real(self.rData.raw8[:, 0]), np.imag(self.rData.raw8[:, 0]),
-            np.real(self.rData.raw8[:, 1]), np.imag(self.rData.raw8[:, 1]),
-            np.real(self.rData.raw8[:, 2]), np.imag(self.rData.raw8[:, 2]),
-            np.ones(n) * tza_gain)).T
+        if settled:
+            try:
+                with self._open_with_retry(os.path.join(self.yyyymmdir, self.fn), "a") as file:
+                    oline = ''.join(f'{item:18.8f} ' for item in line) + '\n'
+                    file.write(oline)
+            except PermissionError as e:
+                # a locked file (antivirus/backup scan, etc.) shouldn't be able
+                # to take down an unattended run -- skip this line and keep
+                # measuring rather than crashing the whole app
+                self.myprint(f'WARNING: could not write to {self.fn} ({e}) -- skipping this line')
 
-        try:
-            with self._open_with_retry(os.path.join(self.yyyymmdir, self.rawfn), "a") as file:
-                for l in dat:
-                    s = (f'{l[0]:10.0f} {l[1]:18.8f} {l[2]:3.0f} '
-                         + ''.join(f'{c:18.8f} ' for c in l[3:-1])
-                         + f'{l[-1]:3.0f}' + '\n')
-                    file.write(s)
-        except PermissionError as e:
-            self.myprint(f'WARNING: could not write to {self.rawfn} ({e}) -- skipping these lines')
+            # every individual point of the ellipse (both switch states, not
+            # switch-averaged), tagged with which switch state it was taken in
+            n = len(self.rData.ats)
+            switch = (np.arange(n) >= n // 2).astype(float)  # 0 = straight, 1 = cross
+            dat = np.vstack((
+                self.rData.ats,
+                np.ones(n) * self.rData.Res["fsig_fit"],
+                switch,
+                np.real(self.rData.raw8[:, 0]), np.imag(self.rData.raw8[:, 0]),
+                np.real(self.rData.raw8[:, 1]), np.imag(self.rData.raw8[:, 1]),
+                np.real(self.rData.raw8[:, 2]), np.imag(self.rData.raw8[:, 2]),
+                np.ones(n) * tza_gain)).T
+
+            try:
+                with self._open_with_retry(os.path.join(self.yyyymmdir, self.rawfn), "a") as file:
+                    for l in dat:
+                        s = (f'{l[0]:10.0f} {l[1]:18.8f} {l[2]:3.0f} '
+                             + ''.join(f'{c:18.8f} ' for c in l[3:-1])
+                             + f'{l[-1]:3.0f}' + '\n')
+                        file.write(s)
+            except PermissionError as e:
+                self.myprint(f'WARNING: could not write to {self.rawfn} ({e}) -- skipping these lines')
+        else:
+            self.myprint(f'Still settling ({self._settle_count}/{self._SETTLE_CYCLES_REQUIRED} stable cycles) '
+                          f'-- not yet recording to run/raw files')
 
         eta1A = np.mean(self.rData.eta1A)
         eta3A = np.mean(self.rData.eta3A)
@@ -521,6 +794,9 @@ class MainWindow(QMainWindow):
             self.rData.Res['R']/1e3, self.rData.Res['tau']*1e9, self.rData.Res['Z']))
         self.myprint(f'ratio = {self._format_prefactor(prefactor)} * (1 + alpha + j*beta)   '
                      f'alpha = {alpha_ppm:+.4f} ppm   beta = {beta_ppm:+.4f} ppm')
+        g12 = self.rData.Res['g12']
+        self.myprint(f'g12 = g1/g2 = {g12.real:.6f}{g12.imag:+.6f}j   '
+                     f'(Re(g12)-1 = {(g12.real-1)*1e6:+.3f} ppm   Im(g12) = {g12.imag*1e6:+.3f} ppm)')
         self.replot()
         self.statusBar.showMessage('Data ready, now plotting', 5000)
 
@@ -560,7 +836,15 @@ class MainWindow(QMainWindow):
                 self._partial_v3B.append(v3)
                 self._partial_eta1B.append(eta1)
                 self._partial_eta3B.append(eta3)
-        self.replot()
+        # Skip the redraw if the active tab is "results" -- that plot reads
+        # self.allData, which only gains a new row once per completed cycle
+        # (onNewData), not per raw point, so redrawing it here would just
+        # repeat the same plot ~Npts*2 times per cycle at growing cost (more
+        # Allan-deviation/Savitzky-Golay work) as self.allData fills up.
+        # "raw"/"scatter"/"residuals" all read self.rSet/the partial lists,
+        # which genuinely change every point, so those still redraw live.
+        if self.tabWidget.master.tabText(self.tabWidget.master.currentIndex()) != 'results':
+            self.replot()
 
     def _on_pause_toggled(self, paused):
         if paused:
@@ -597,6 +881,7 @@ class MainWindow(QMainWindow):
         if self.buPause.isChecked():
             return   # hold here; _on_pause_toggled will call goagain when resumed
         if self.quit:
+            self._turn_off_signal_generator()
             self.loopfinished = True
             self.close()
             return
@@ -619,10 +904,11 @@ class MainWindow(QMainWindow):
             return
         self.mydvm.moveToThread(self.thread)
 
-        V1 = self.v1amp*np.exp(1j*np.deg2rad(self.v1ang))
-        V2, dV, g1, g2 = self._v2_complex(), 0.01, 1, 1
+        V1_straight = self.v1amp_straight*np.exp(1j*np.deg2rad(self.v1ang_straight))
+        V1_cross = self.v1amp_cross*np.exp(1j*np.deg2rad(self.v1ang_cross))
+        V2, dV, g1, g2 = self._v2_complex(), self.cfg.getfloatkey('MODDEPTH'), 1, 1
         modulation = not self.cbModOff.isChecked()
-        self.mydvm.storeV(V1, V2, dV, self.fsig, g1, g2, modulation=modulation)
+        self.mydvm.storeV(V1_straight, V1_cross, V2, dV, self.fsig, g1, g2, modulation=modulation)
 
         self.mydvm.dataReady.connect(self.onNewData)
         self.mydvm.dataSetReady.connect(self.onNewSet)
@@ -647,6 +933,93 @@ class MainWindow(QMainWindow):
     def fm(self):
         self.fsig -= self.fstep.value()
         self._update_freq_label()
+
+    def _fit_v1_history_2d(self, v1_hist, e3_hist):
+        """General real 2x2 linear fit of e3_hist (eta3 means) against
+        v1_hist (that same state's V1 history):
+            Re(eta3) = A*Re(V1) + B*Im(V1) + E
+            Im(eta3) = C*Re(V1) + D*Im(V1) + F
+        Unlike a single complex slope (eta3 = slope*V1 - c), this doesn't
+        force Re(V1)/Im(V1) to couple into Re(eta3)/Im(eta3) through a pure
+        rotation+scale -- it lets the data show whatever coupling actually
+        exists (see the 11/24 "I don't think Re and Im are decoupled"
+        discussion). V1_target is where the two solved lines (Re=0, Im=0)
+        cross; how close to parallel they are is exactly the fit's
+        conditioning, which is why plotv1fit draws both lines rather than
+        just reporting the crossing point.
+
+        Returns (V1s, E3s, (A,B,E), (C,D,F), V1_target), or None if there
+        isn't enough history yet (need > 3 points for 3 unknowns per
+        component to leave any residual degrees of freedom) or the 2x2
+        system is exactly singular."""
+        V1s = np.asarray(v1_hist)
+        E3s = np.asarray(e3_hist)
+        n = len(V1s)
+        if n < 4:
+            return None
+        X = np.column_stack([V1s.real, V1s.imag, np.ones(n)])
+        coeffs_re, *_ = np.linalg.lstsq(X, E3s.real, rcond=None)
+        coeffs_im, *_ = np.linalg.lstsq(X, E3s.imag, rcond=None)
+        A, B, E = coeffs_re
+        C, D, F = coeffs_im
+        try:
+            x, y = np.linalg.solve(np.array([[A, B], [C, D]]), np.array([-E, -F]))
+        except np.linalg.LinAlgError:
+            return None
+        return list(V1s), list(E3s), (A, B, E), (C, D, F), complex(x, y)
+
+    def _adjust_v1_state(self, v1_hist, e3_hist, v1amp, v1ang, eta3_mean, eta1_mean, mratio1_state, probe):
+        """One switch state's (straight or cross) windowed-fit V1 null
+        step: appends (V1_old, eta3_mean) to v1_hist/e3_hist (mutated in
+        place, trimmed to _V1_HISTORY_LEN), fits the general 2x2 model
+        (_fit_v1_history_2d), and damps a step toward wherever that fit
+        says eta3_mean=0, plus a small rotating exploration probe on top
+        (see _V1_PROBE_SIZE_FRAC) so the history covers real 2D area
+        instead of just the correction's own direction. Falls back to the
+        original one-shot eta1/mratio1 self-calibration -- using this
+        state's own eta1_mean/mratio1_state, not the combined one -- when
+        there isn't enough history yet or the fit is degenerate. Returns
+        (fit_result, new_v1amp, new_v1ang)."""
+        V1_old = v1amp * np.exp(1j * np.deg2rad(v1ang))
+        v1_hist.append(V1_old)
+        e3_hist.append(eta3_mean)
+        if len(v1_hist) > self._V1_HISTORY_LEN:
+            v1_hist.pop(0)
+            e3_hist.pop(0)
+
+        fit_result = self._fit_v1_history_2d(v1_hist, e3_hist)
+        if fit_result is not None:
+            V1_target = fit_result[-1]
+        elif mratio1_state is not None:
+            V1_target = V1_old * (-mratio1_state / eta1_mean)
+        else:
+            # "modulation off" doesn't compute a per-switch-state mratio1
+            # (see CustomData._calc_no_modulation) -- with neither a
+            # history fit nor a one-shot fallback available, hold V1 this
+            # cycle rather than erroring
+            V1_target = V1_old
+
+        # damped step toward V1_target rather than jumping straight there
+        # (see _V1_ADJUST_DAMPING) -- same fixed point, gentler approach --
+        # plus the exploration probe, which does NOT share that fixed
+        # point (it's deliberate excitation, not correction)
+        V1_new = V1_old + self._V1_ADJUST_DAMPING * (V1_target - V1_old) + probe
+        return fit_result, np.abs(V1_new), np.degrees(np.angle(V1_new))
+
+    def _moddepth_ceiling(self):
+        """Upper bound on MODDEPTH for right now, based on whichever of the
+        two V1 centers is currently smaller (the more conservative choice,
+        since both states share one MODDEPTH)."""
+        v1amp = min(self.v1amp_straight, self.v1amp_cross)
+        return (self._MODDEPTH_CEIL_HIGH if v1amp >= self._MODDEPTH_CEIL_VTHRESH
+                else self._MODDEPTH_CEIL_LOW)
+
+    def _set_moddepth(self, value):
+        """Set MODDEPTH, rounded to 4 decimal places -- the signal generator
+        is only ever sent SOUR1:VOLT to 4 decimals (see Meas3.prepForMeas),
+        so any finer precision in the config is meaningless and just adds
+        noise to the log/config-tab readout."""
+        self.cfg.setfloatkey('MODDEPTH', round(value, 4))
 
     def _on_tza_gain(self, gain_id):
         self._apply_tza_gain(gain_id)
@@ -679,6 +1052,7 @@ class MainWindow(QMainWindow):
         ref_type, ref_value = CustomData.IMPEDANCE_PRESETS[label]
         self.myprint(f'Reference set to {label} ({ref_type}, {ref_value:.6g})')
         self._update_ratio_label()
+        self._apply_v1ampmax_default()
 
     def _apply_dut_preset(self, label):
         """Persist the DUT-component selection. Metadata/logging + the
@@ -688,6 +1062,18 @@ class MainWindow(QMainWindow):
         dut_type, dut_value = CustomData.IMPEDANCE_PRESETS[label]
         self.myprint(f'DUT set to {label} ({dut_type}, {dut_value:.6g})')
         self._update_ratio_label()
+        self._apply_v1ampmax_default()
+
+    def _apply_v1ampmax_default(self):
+        """Set V1AMPMAX to _V1AMPMAX_PRESET_DEFAULT whenever REF/DUT changes
+        -- unless the user has already put their own V1AMPMAX in
+        R2FLight.ini (directly, or via the config tab), in which case that
+        value is left alone for good (see CFG.was_explicitly_set)."""
+        if self.cfg.was_explicitly_set('V1AMPMAX'):
+            return
+        if self.cfg.getfloatkey('V1AMPMAX') != self._V1AMPMAX_PRESET_DEFAULT:
+            self.cfg.setfloatkey('V1AMPMAX', self._V1AMPMAX_PRESET_DEFAULT)
+            self.myprint(f'V1AMPMAX set to the default {self._V1AMPMAX_PRESET_DEFAULT:g} V for this REF/DUT pair')
 
     def _update_ratio_label(self):
         # magnitude only (matches the plain "10:1"-style comparison ratio) --
@@ -703,30 +1089,37 @@ class MainWindow(QMainWindow):
         V1'/V2' = -Z_DUT/Z_REF (see derivation), and V1'~=V1, V2'~=V2 is a
         good enough starting approximation (the "adjust V1 (null eta3)"
         feedback refines it further from real data once cycles start).
-        V2 starts at 6+0j V; if that implies |V1| > 10 V, V2 is stepped down
-        by 10x and V1 recomputed, until |V1| < 10 V."""
+        V2 starts at the V2AMPSTART ini setting; if that implies |V1| >
+        V1AMPMAX, V2 is stepped down by 10x and V1 recomputed, until |V1| <
+        V1AMPMAX. Both are hardware-range-dependent (the DVM's ACQ3:VOLT
+        input range on channels 101/102), hence configurable rather than
+        hardcoded."""
         ref_type, ref_value = CustomData.IMPEDANCE_PRESETS[self.cfg.getstrkey('REFPRESET')]
         dut_type, dut_value = CustomData.IMPEDANCE_PRESETS[self.cfg.getstrkey('DUTPRESET')]
         z_ref = CustomData.nominal_impedance(ref_type, ref_value, self.fsig)
         z_dut = CustomData.nominal_impedance(dut_type, dut_value, self.fsig)
 
-        v2amp = 6.0
+        v1_max = self.cfg.getfloatkey('V1AMPMAX')
+        v2amp = self.cfg.getfloatkey('V2AMPSTART')
         for _ in range(10):
             V2 = complex(v2amp, 0.0)
             V1 = -V2 * (z_dut / z_ref)
-            if abs(V1) < 10.0:
+            if abs(V1) < v1_max:
                 break
             v2amp /= 10.0
         else:
-            self.myprint('WARNING: could not bring |V1| under 10 V after 10 reductions of V2 '
-                          '-- using the last estimate anyway')
+            self.myprint(f'WARNING: could not bring |V1| under {v1_max:g} V after 10 reductions '
+                          f'of V2 -- using the last estimate anyway')
 
         self.v2amp = v2amp
         self.v2ang = 0.0
-        self.v1amp = abs(V1)
-        self.v1ang = np.degrees(np.angle(V1))
+        # both switch states start from the same theoretical estimate --
+        # only live data (onNewData's "adjust V1") is allowed to split them
+        # apart from here
+        self.v1amp_straight = self.v1amp_cross = abs(V1)
+        self.v1ang_straight = self.v1ang_cross = np.degrees(np.angle(V1))
         self.myprint(f'Balance estimate: V1 = {V1.real:+.4f}{V1.imag:+.4f}j V '
-                     f'({self.v1amp:.4f} V, {self.v1ang:.4f} deg)   '
+                     f'({self.v1amp_straight:.4f} V, {self.v1ang_straight:.4f} deg)   '
                      f'V2 = {V2.real:+.4f}{V2.imag:+.4f}j V')
         self._update_v1amp_label()
         self._update_angle_label()
@@ -774,33 +1167,56 @@ class MainWindow(QMainWindow):
                     raise
                 time.sleep(delay)
 
+    def _refresh_date_dirs(self):
+        """Recompute monthdir/yyyymmdir from the current date, creating them
+        if needed. Called at __init__ and again at every Start (not just
+        once at launch), so leaving the app running across midnight and
+        then starting a new run doesn't keep writing into yesterday's
+        folder. self.monthdir: where the .LOG file lives (one file per day,
+        but not nested into a day subfolder -- easier to find/tail across a
+        whole month). self.yyyymmdir: where run*.dat/raw*.dat/etc. go,
+        nested per-day since there can be many of them."""
+        tnow = time.localtime()
+        self.monthdir = os.path.join(r'c:\DATA\R2F', time.strftime('%Y%m', tnow))
+        if not os.path.isdir(self.monthdir):
+            os.mkdir(self.monthdir)
+        bd = os.path.join(self.monthdir, time.strftime('%Y%m%d', tnow))
+        if not os.path.isdir(bd):
+            os.mkdir(bd)
+        self.yyyymmdir = bd
+
     def _create_run_files(self):
         """Create the timestamped run*.dat/raw*.dat files and write their
         headers. Called from _on_start_clicked so the filename timestamp
         reflects when the measurement actually began, not program launch."""
+        self._refresh_date_dirs()
         tnow = time.localtime()
         self.fn    = 'run' + time.strftime('%H%M%S', tnow) + '.dat'
         self.rawfn = 'raw' + time.strftime('%H%M%S', tnow) + '.dat'
+        self.cfg.save_copy(os.path.join(self.yyyymmdir, 'config' + time.strftime('%H%M%S', tnow) + '.ini'))
 
         ref_preset = self.cfg.getstrkey('REFPRESET')
         dut_preset = self.cfg.getstrkey('DUTPRESET')
         ref_type, ref_value = CustomData.IMPEDANCE_PRESETS[ref_preset]
         dut_type, dut_value = CustomData.IMPEDANCE_PRESETS[dut_preset]
         prefactor = self._nominal_ratio_prefactor()
-        setup_header = (f'# REF: {ref_preset} ({ref_type}, {ref_value:.6e})   '
+        setup_header = (f'# {self.run_title}\n'
+                         f'# REF: {ref_preset} ({ref_type}, {ref_value:.6e})   '
                          f'DUT: {dut_preset} ({dut_type}, {dut_value:.6e}, nominal)   '
                          f'ratio: {abs(prefactor):g}:1   '
                          f'result = {self._format_prefactor(prefactor)}*(1+alpha+j*beta), '
-                         f'alpha/beta in ppm\n')
+                         f'alpha/beta in ppm\n'
+                         f'# fsig_nominal = {self.fsig:.6f} Hz (signal generator setpoint; '
+                         f'the fsig column below is the fitted frequency, per cycle)\n')
 
         with self._open_with_retry(os.path.join(self.yyyymmdir, self.fn), "w") as file:
             file.write(setup_header)
             file.write('#' + ''.join(f'{h:>18} ' for h in
-                        ['ts', 'fsig/Hz', 'Re(mratio1)', 'Im(mratio1)', 'R/Ohm', 'tau/s',
+                        ['ts', 'fsig_fit/Hz', 'Re(mratio1)', 'Im(mratio1)', 'R/Ohm', 'tau/s',
                          'Re(Z)', 'Im(Z)', 'Re(Y)', 'Im(Y)', 'alpha/ppm', 'beta/ppm']) + '\n')
         with self._open_with_retry(os.path.join(self.yyyymmdir, self.rawfn), "w") as file:
             file.write(setup_header)
-            file.write('#' + f'{"ts":>9} ' + f'{"fsig/Hz":>18} ' + f'{"switch":>3} '
+            file.write('#' + f'{"ts":>9} ' + f'{"fsig_fit/Hz":>18} ' + f'{"switch":>3} '
                         + ''.join(f'{h:>18} ' for h in
                         ['Re(V1)', 'Im(V1)', 'Re(V2)', 'Im(V2)', 'Re(V3)', 'Im(V3)'])
                         + f'{"TZAgain":>3}'
@@ -809,6 +1225,40 @@ class MainWindow(QMainWindow):
     def _on_start_clicked(self):
         if self._armed:
             return
+
+        title, ok = QInputDialog.getText(self, 'Run Title', 'Enter a title for this run:')
+        if not ok:
+            return
+        self.run_title = title.strip()
+        self._settle_count = 0
+        # fresh windowed-fit history for the new run -- carrying over
+        # points from whatever the bridge was doing before Start would mix
+        # two different physical conditions into one fit
+        self._v1_hist_V1_straight = []
+        self._v1_hist_E3_straight = []
+        self._v1_hist_V1_cross = []
+        self._v1_hist_E3_cross = []
+        self._v1_hist_key = None
+        self._v1_probe_angle_straight = 0.0
+        self._v1_probe_angle_cross = np.pi
+        self._v1_probe_scale_straight = 1.0
+        self._v1_probe_scale_cross = 1.0
+        # auto-shrink (see onNewData's TZA auto-step) never takes MODDEPTH
+        # below 10% of the shipped default -- keeps the ellipse from
+        # collapsing to nothing, which would starve the eta1/eta3 regression
+        # of the spread it needs for a good fit. Deliberately NOT 10% of
+        # whatever MODDEPTH currently is: that value may itself already be
+        # whatever a previous run's auto-shrink left behind (it persists to
+        # the ini), which would let the floor ratchet down a little further
+        # every time a new, unrelated measurement is started -- exactly what
+        # silently happened across the 11/23 and 11/24 sessions, leaving
+        # MODDEPTH stuck at ~0.00024 V (down from the 0.012 V default) with
+        # no way to recover without noticing and manually overriding it.
+        # (MODDEPTH itself is fully reset to the current ceiling further
+        # below, once V1's amplitude for this run is known -- see
+        # _compute_balance_v1v2 and the MODDEPTH reset right after it.)
+        self._moddepth_floor = self._MODDEPTH_ABS_MIN
+
         self._armed = True
 
         ref_preset = self.cfg.getstrkey('REFPRESET')
@@ -817,10 +1267,32 @@ class MainWindow(QMainWindow):
         dut_type, _ = CustomData.IMPEDANCE_PRESETS[dut_preset]
         banner = '#' * 70
         self.myprint(banner)
+        self.myprint(f'Title: {self.run_title}')
         self.myprint(f'REF: {ref_preset} ({ref_type})   DUT: {dut_preset} ({dut_type})')
         self.myprint(banner)
 
         self._compute_balance_v1v2()
+        # Reset MODDEPTH to the ceiling for THIS run's V1 amplitude, not
+        # whatever value persisted in the ini from a previous run at a
+        # different REF/DUT/V1 operating point -- same reasoning as why TZA
+        # gain always resets to _TZA_STARTUP_GAIN here rather than carrying
+        # over. Without this, MODDEPTH can get stuck well below where it
+        # could usefully be: confirmed 11/25 -- a run left MODDEPTH shrunk
+        # to its floor (0.0012 V, for a small-V1 REF/DUT pairing), then a
+        # later run with REF/DUT swapped back to a large-V1 pairing (ceiling
+        # 0.012 V) started from that same stale 0.0012 V and stayed there
+        # for its full ~30 minute duration -- the SNR-growth safeguard below
+        # only grows MODDEPTH when the regression is actually noise-starved,
+        # which it wasn't (gain had room to compensate), so nothing ever
+        # pushed it back up on its own. _moddepth_floor (not _MODDEPTH_ABS_MIN)
+        # is skipped here: it's the shrink-for-headroom floor, not relevant
+        # until the TZA auto-step logic actually needs to shrink again.
+        ceiling = self._moddepth_ceiling()
+        old_moddepth = self.cfg.getfloatkey('MODDEPTH')
+        if abs(old_moddepth - ceiling) > 1e-4:
+            self.myprint(f'MODDEPTH reset from {old_moddepth:.5f} V to the {ceiling:.5f} V ceiling '
+                         f'for the current V1 amplitude')
+            self._set_moddepth(ceiling)
         self._create_run_files()
         self.buStart.setEnabled(False)
         self.buStop.setEnabled(True)
@@ -836,16 +1308,17 @@ class MainWindow(QMainWindow):
         if not self._armed:
             return
         self._armed = False
-        self.myprint('Stop requested -- aborting current cycle')
-        self.statusBar.showMessage('Stopped')
+        self.myprint('Stop requested -- will finish reading back the current point, then stop')
+        self.statusBar.showMessage('Stopping...')
         if hasattr(self, 'mydvm'):
+            # just the flag -- never write to self.mydvm.dvm/sg1 from this
+            # (GUI) thread. The worker thread may be mid-VISA-call on that
+            # same session at this exact moment; two threads issuing VISA
+            # commands on one session concurrently can corrupt the command
+            # stream and is a plausible cause of instrument errors/beeps.
+            # Meas.start() already reads _stop_requested at safe checkpoints
+            # and always finishes reading back a trigger it already sent.
             self.mydvm._stop_requested = True
-            if self.mydvm._daq_armed:
-                try:
-                    self.mydvm.dvm.write('ABOR3,(@101:104)')
-                    self.mydvm.dvm.write('*CLS')
-                except Exception:
-                    pass
         # reset pause state without triggering _on_pause_toggled (which would
         # log "Resumed" and re-call goagain() -- harmless since goagain()
         # now no-ops while not armed, but confusing in the log)
@@ -862,8 +1335,9 @@ class MainWindow(QMainWindow):
     def _on_reset_clicked(self):
         """Clears the accumulated results-tab history (f/alpha/beta/Allan
         deviation) -- e.g. to drop the initial gain-hunting/settling
-        transient from the view. Doesn't touch run*.dat/raw*.dat (those keep
-        the full record) or interrupt a measurement in progress."""
+        transient from the view. Doesn't touch run*.dat/raw*.dat (those
+        already skip the burn-in on their own -- see the settle gate in
+        onNewData) or interrupt a measurement in progress."""
         self.allData = CustomData.DAQBuffer(1000, cols=12)
         self.myprint('Results plot history reset')
         self.replot()
@@ -883,28 +1357,50 @@ class MainWindow(QMainWindow):
     # Exit handling
     # ------------------------------------------------------------------
 
+    def _turn_off_signal_generator(self):
+        """Best-effort: turn off both signal-generator output channels.
+        Only ever called from points where no measurement thread is active
+        (see call sites), so it's safe to open a fresh VISA session here on
+        the GUI thread without racing the worker's own session."""
+        try:
+            rm = pyvisa.ResourceManager()
+            sg1_pattern = "^USB.*:MY62.*"
+            candidates = sorted(i for i in rm.list_resources() if re.search(sg1_pattern, i))
+            if not candidates:
+                self.myprint('Quit: signal generator not found -- outputs not turned off')
+                rm.close()
+                return
+            sg1 = rm.open_resource(candidates[0])
+            try:
+                sg1.write('OUTP1 OFF')
+                sg1.write('OUTP2 OFF')
+                self.myprint('Quit: signal generator outputs 1 and 2 turned off')
+            finally:
+                sg1.close()
+            rm.close()
+        except Exception as e:
+            self.myprint(f'Quit: could not turn off signal generator outputs ({e})')
+
     def finishUp(self):
         self.quit = True
         if not self._armed:
             # Never started (or already stopped) -- goagain() isn't going to
             # fire again on its own to notice self.quit, so finalize directly
             # (mirrors what goagain() does once an in-flight cycle unwinds).
+            self._turn_off_signal_generator()
             self.loopfinished = True
             self.close()
             return
-        self.statusBar.showMessage('Aborting measurement, please wait...')
-        self.myprint("Abort requested — stopping current measurement")
+        self.statusBar.showMessage('Finishing current point, then quitting...')
+        self.myprint("Quit requested — will finish reading back the current point, then quit")
         # Set the flag directly on the worker — the signal/slot route doesn't
         # work here because the worker thread's event loop never runs while
-        # start() is blocking in its for loop.
+        # start() is blocking in its for loop. Just the flag, though -- never
+        # write to self.mydvm.dvm/sg1 from this (GUI) thread; see the same
+        # note in _on_stop_clicked(). Meas.start() always finishes reading
+        # back a trigger it already sent before checking this flag again.
         if hasattr(self, 'mydvm'):
             self.mydvm._stop_requested = True
-            if self.mydvm._daq_armed:
-                try:
-                    self.mydvm.dvm.write('ABOR3,(@101:104)')
-                    self.mydvm.dvm.write('*CLS')
-                except Exception:
-                    pass
 
     def closeEvent(self, event):
         if not self.loopfinished:
@@ -1030,6 +1526,24 @@ class MainWindow(QMainWindow):
 
         self._draw_grid(self.residualplots)
 
+    @staticmethod
+    def _add_marker_legend(ax, color, show_fit=False):
+        """Small legend explaining what the markers on a switch-differentiated
+        scatter panel mean: circle vs square is switch state (straight/cross),
+        open vs filled is raw data vs a fitted overlay (only where both are
+        plotted, e.g. eta1). Shown in a neutral gray outline so it doesn't
+        itself look like a data point."""
+        handles = [
+            Line2D([], [], marker='o', linestyle='None', markerfacecolor='none',
+                   markeredgecolor='0.4', markersize=7, label='straight'),
+            Line2D([], [], marker='s', linestyle='None', markerfacecolor='none',
+                   markeredgecolor='0.4', markersize=7, label='cross'),
+        ]
+        if show_fit:
+            handles.append(Line2D([], [], marker='o', linestyle='None', markerfacecolor='0.4',
+                                   markeredgecolor='0.4', markersize=7, label='fit'))
+        ax.legend(handles=handles, fontsize=7, loc='best', framealpha=0.7)
+
     def plotscatter(self):
         self._clear_grid(self.scatterplots)
 
@@ -1051,9 +1565,12 @@ class MainWindow(QMainWindow):
         eta1A, eta1B = np.array(self._partial_eta1A), np.array(self._partial_eta1B)
         eta3A, eta3B = np.array(self._partial_eta3A), np.array(self._partial_eta3B)
         self._plot_switch_points(self.scatterplots[0, 0].canvas.ax1, v1A, v1B, 'm')
+        self._add_marker_legend(self.scatterplots[0, 0].canvas.ax1, 'm')
         self._plot_switch_points(self.scatterplots[0, 1].canvas.ax1, v3A, v3B, 'c')
+        self._add_marker_legend(self.scatterplots[0, 1].canvas.ax1, 'c')
         self._plot_switch_points(self.scatterplots[1, 0].canvas.ax1, eta1A, eta1B, 'r')
         self._plot_switch_points(self.scatterplots[1, 1].canvas.ax1, eta3A, eta3B, 'b')
+        self._add_marker_legend(self.scatterplots[1, 1].canvas.ax1, 'b')
 
         # Fitted eta1 (solid symbols), so the regression's goodness of fit is
         # visible against the open (raw) eta1 symbols above. Two complex
@@ -1066,6 +1583,7 @@ class MainWindow(QMainWindow):
         mgain1B, mratio1B = R2FLightAux.fit_eta_regression(eta1B, eta3B)
         eta1B_fit = mgain1B*eta3B - mratio1B if mgain1B is not None else np.array([])
         self._plot_switch_points(self.scatterplots[1, 0].canvas.ax1, eta1A_fit, eta1B_fit, 'r', filled=True)
+        self._add_marker_legend(self.scatterplots[1, 0].canvas.ax1, 'r', show_fit=True)
 
         # V1 ellipses (both switch states, top-left only, no ellipses
         # anywhere else) need a full switch-state sweep, so those still come
@@ -1079,12 +1597,15 @@ class MainWindow(QMainWindow):
                 self.rData.V1ElliB.plot_elli(self.scatterplots[0, 0].canvas.ax1, ellipse_color='purple')
 
         if self.rData.Res['ts'] > 0:
-            np.savetxt(os.path.join(self.yyyymmdir, 'eta1.dat'),
-                       np.vstack((np.real(self.rData.eta1), np.imag(self.rData.eta1))).T)
-            np.savetxt(os.path.join(self.yyyymmdir, 'eta3.dat'),
-                       np.vstack((np.real(self.rData.eta3), np.imag(self.rData.eta3))).T)
-            np.savetxt(os.path.join(self.yyyymmdir, 'V1.dat'),
-                       np.vstack((np.real(self.rData.ave4[:, 0]), np.imag(self.rData.ave4[:, 0]))).T)
+            try:
+                with self._open_with_retry(os.path.join(self.yyyymmdir, 'eta1.dat'), "w") as file:
+                    np.savetxt(file, np.vstack((np.real(self.rData.eta1), np.imag(self.rData.eta1))).T)
+                with self._open_with_retry(os.path.join(self.yyyymmdir, 'eta3.dat'), "w") as file:
+                    np.savetxt(file, np.vstack((np.real(self.rData.eta3), np.imag(self.rData.eta3))).T)
+                with self._open_with_retry(os.path.join(self.yyyymmdir, 'V1.dat'), "w") as file:
+                    np.savetxt(file, np.vstack((np.real(self.rData.ave4[:, 0]), np.imag(self.rData.ave4[:, 0]))).T)
+            except PermissionError as e:
+                self.myprint(f'WARNING: could not write eta1.dat/eta3.dat/V1.dat ({e}) -- skipping this update')
 
         self._draw_grid(self.scatterplots)
 
@@ -1132,10 +1653,97 @@ class MainWindow(QMainWindow):
 
         self._draw_grid(self.resultplots)
 
+    @staticmethod
+    def _draw_null_line(ax, coeffs, xlim, color, label):
+        """Draws the line p*x + q*y + r = 0 (one of the two "=0" contours
+        from _fit_v1_history_2d) across xlim, in the (Re(V1), Im(V1))
+        plane. Falls back to a vertical line if q is too small to divide by
+        (the line is nearly vertical)."""
+        p, q, r = coeffs
+        xx = np.asarray(xlim, dtype=float)
+        if abs(q) > 1e-12 * max(abs(p), 1e-30):
+            ax.plot(xx, -(p * xx + r) / q, '-', color=color, label=label)
+        elif abs(p) > 0:
+            ax.axvline(-r / p, color=color, label=label)
+
+    def _plot_v1_fit_row(self, row, fit_result, row_label):
+        """Fills one row of the v1fit grid from a (V1s, E3s, (A,B,E),
+        (C,D,F), V1_target) tuple as returned by _fit_v1_history_2d, or a
+        placeholder if there isn't one yet. Both columns are a filled
+        contour of |eta3_mean| (from the fitted model) over the (Re(V1),
+        Im(V1)) plane -- a single color map reads at a glance as "which way
+        is downhill", unlike two separately-plotted lines -- with the
+        observed V1 history and the solved null (the map's minimum)
+        overlaid. Column 0 is zoomed to the actual data, column 1 is zoomed
+        out far enough to also show the solved null, however far outside
+        the data that turns out to be. A long, narrow valley (rather than a
+        round bowl) around the minimum *is* the fit's conditioning: it
+        means the minimum is well-determined across the valley's short axis
+        but poorly determined along its length, which is exactly what made
+        the old per-component (Re-only/Im-only) view look like runaway
+        extrapolation."""
+        ax_zoom, ax_full = self.v1fitplots[row, 0].canvas.ax1, self.v1fitplots[row, 1].canvas.ax1
+        for ax, title in ((ax_zoom, f'{row_label}: zoomed to data'),
+                          (ax_full, f'{row_label}: full (incl. solved null)')):
+            ax.set_xlabel('Re(V1) / V')
+            ax.set_ylabel('Im(V1) / V')
+            ax.set_title(title)
+
+        if fit_result is None:
+            for ax in (ax_zoom, ax_full):
+                ax.text(0.5, 0.5, 'collecting history...', ha='center', va='center',
+                        transform=ax.transAxes)
+            return
+
+        V1s, E3s, re_coeffs, im_coeffs, V1_target = fit_result
+        V1s = np.asarray(V1s)
+        xs, ys = V1s.real, V1s.imag
+        xt, yt = V1_target.real, V1_target.imag
+        A, B, E = re_coeffs
+        C, D, F = im_coeffs
+
+        pad_x = max(xs.max() - xs.min(), 1e-9) * 0.5
+        pad_y = max(ys.max() - ys.min(), 1e-9) * 0.5
+        zoom_xlim = (xs.min() - pad_x, xs.max() + pad_x)
+        zoom_ylim = (ys.min() - pad_y, ys.max() + pad_y)
+        full_xlim = (min(zoom_xlim[0], xt) - pad_x, max(zoom_xlim[1], xt) + pad_x)
+        full_ylim = (min(zoom_ylim[0], yt) - pad_y, max(zoom_ylim[1], yt) + pad_y)
+
+        for col, (ax, xlim, ylim) in enumerate(((ax_zoom, zoom_xlim, zoom_ylim),
+                                                 (ax_full, full_xlim, full_ylim))):
+            xx = np.linspace(xlim[0], xlim[1], 100)
+            yy = np.linspace(ylim[0], ylim[1], 100)
+            XX, YY = np.meshgrid(xx, yy)
+            mag = np.hypot(A * XX + B * YY + E, C * XX + D * YY + F)
+            ax.contourf(XX, YY, mag, levels=20, cmap='viridis')
+            self._draw_null_line(ax, re_coeffs, xlim, 'white', 'Re(eta3)=0')
+            self._draw_null_line(ax, im_coeffs, xlim, '0.3', 'Im(eta3)=0')
+            ax.plot(xs, ys, 'o', color='tab:red', label='observed V1')
+            ax.plot([xt], [yt], '*', color='tab:orange', markersize=12, label='solved null')
+            ax.set_xlim(xlim)
+            ax.set_ylim(ylim)
+            ax.legend(fontsize=6)
+
+    def plotv1fit(self):
+        """'v1fit' tab: the general 2x2 linear fit onNewData's "adjust V1"
+        solves to find where eta3_mean=0, fit separately for each switch
+        state (top row: straight, bottom row: cross) since they aren't
+        guaranteed to agree on where the null actually is. See
+        _plot_v1_fit_row/_fit_v1_history_2d for what each panel shows."""
+        self._clear_grid(self.v1fitplots)
+        self._plot_v1_fit_row(0, self._v1_fit_result_straight, 'straight')
+        self._plot_v1_fit_row(1, self._v1_fit_result_cross, 'cross')
+        self._draw_grid(self.v1fitplots)
+
     def showOutput(self):
-        self.output.setText('\n'.join(self.mytext))
+        # Only stick to the bottom if the user was already there (reading
+        # live updates); if they've scrolled up to read older lines, keep
+        # their place instead of yanking them back down on every new line.
         scrollbar = self.output.verticalScrollBar()
-        scrollbar.setValue(scrollbar.maximum())
+        at_bottom = scrollbar.value() >= scrollbar.maximum() - 2
+        old_value = scrollbar.value()
+        self.output.setText('\n'.join(self.mytext))
+        scrollbar.setValue(scrollbar.maximum() if at_bottom else old_value)
 
     def replot(self):
         """Redraws whichever data tab is currently active. Called on every
@@ -1150,6 +1758,8 @@ class MainWindow(QMainWindow):
             self.plotresiduals()
         elif tat == 'results':
             self.plotresults()
+        elif tat == 'v1fit':
+            self.plotv1fit()
         elif tat == 'msg':
             self.showOutput()
 
@@ -1172,8 +1782,21 @@ class MainWindow(QMainWindow):
         t2 = n.strftime('%m/%d') + ' ' + t1 + '\n'
         fn = 'R2FLight_' + n.strftime('%m%d%Y') + '.LOG'
         if self.monthdir:
-            with open(os.path.join(self.monthdir, fn), "a") as file:
-                file.write(t2)
+            # queue this line, then try to flush everything pending (this
+            # line plus any earlier ones a lock held back) -- myprint() is
+            # called constantly, from both threads, so a blocking retry
+            # loop here (as used for the once-per-cycle run*.dat/raw*.dat
+            # writes) would be disruptive; buffering and catching up on the
+            # next call is non-blocking and eventually consistent, and
+            # never loses a line even if e.g. a background robocopy job
+            # holds the file locked for a while
+            self._pending_log_lines.append(t2)
+            try:
+                with open(os.path.join(self.monthdir, fn), "a") as file:
+                    file.writelines(self._pending_log_lines)
+                self._pending_log_lines.clear()
+            except PermissionError:
+                pass
         self.mytext.append(t1)
         while len(self.mytext) > self.mytextmaxlen:
             self.mytext.pop(0)
@@ -1185,7 +1808,7 @@ class MyTabWidget(QWidget):
         self.master = QTabWidget()
         self.master.resize(300, 200)
 
-        tablabels = ['raw', 'scatter', 'residuals', 'results', 'msg', 'config']
+        tablabels = ['raw', 'scatter', 'residuals', 'results', 'v1fit', 'msg', 'config']
         self.mytabs = [QWidget() for _ in tablabels]
         for tab, label in zip(self.mytabs, tablabels):
             self.master.addTab(tab, label)
@@ -1197,6 +1820,7 @@ class MyTabWidget(QWidget):
             'scatter': parent.scatterplots,
             'residuals': parent.residualplots,
             'results': parent.resultplots,
+            'v1fit': parent.v1fitplots,
         }
         for label, plots in plot_groups.items():
             glayout = QGridLayout()

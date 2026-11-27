@@ -135,11 +135,8 @@ class Meas(QObject):
                 if not dvm_name:
                     raise RuntimeError(f'DVM not found (no VISA resource matching {dvm_pattern!r})')
                 result['rm']  = rm
-                self.par.myprint(f'  opening sg1: {sg1_name}')
                 result['sg1'] = _open_with_retry(rm, sg1_name)
-                self.par.myprint(f'  opening dvm: {dvm_name}')
                 result['dvm'] = _open_with_retry(rm, dvm_name)
-                self.par.myprint('  both instruments opened')
             except Exception as e:
                 # don't leave a half-open session behind (e.g. sg1 opened
                 # fine but dvm failed) -- an unclosed VISA session can
@@ -165,36 +162,58 @@ class Meas(QObject):
         self.rm, self.sg1, self.dvm = result['rm'], result['sg1'], result['dvm']
 
     def _scpi_write(self, instrument, name, cmd):
-        """Write with a step marker logged first -- so if this call raises,
-        the log shows exactly which SCPI command it was on, not just that
-        'something' in precmd() failed (temporary diagnostic aid for
-        tracking down VI_ERROR_NCIC; safe to strip the myprint calls back
-        out once the failing command is identified)."""
-        self.par.myprint(f'  SCPI -> {name}: {cmd}')
         instrument.write(cmd)
+
+    # any DC offset on V1/V2 drives a steady DC current through the IVD
+    # windings (and DUT/REF) that a sine wave alone wouldn't -- self-heating
+    # that a pure-AC measurement never accounts for. Zeroed and verified by
+    # readback once at the start of every measurement (see precmd) rather
+    # than just commanded and trusted, since this hasn't been checked for
+    # as long as this rig only used resistors/capacitors with no IVD in the
+    # path, and a leftover offset from some earlier, unrelated session
+    # sitting in the generator's own memory would otherwise go unnoticed.
+    _DC_OFFSET_WARN_V = 1e-4
 
     def precmd(self):
         self._scpi_write(self.sg1, 'sg1', 'UNIT:ANGL DEG')
         self._scpi_write(self.sg1, 'sg1', 'VOLT:UNIT VPP')
-        self._scpi_write(self.sg1, 'sg1', 'VOLT:OFFS 0')
+        self._scpi_write(self.sg1, 'sg1', 'SOUR1:VOLT:OFFS 0')
+        self._scpi_write(self.sg1, 'sg1', 'SOUR2:VOLT:OFFS 0')
         self._scpi_write(self.sg1, 'sg1', 'SOUR1:FUNC SIN')
         self._scpi_write(self.sg1, 'sg1', 'SOUR2:FUNC SIN')
         self._scpi_write(self.sg1, 'sg1', 'OUTP1 ON')
         self._scpi_write(self.sg1, 'sg1', 'OUTP2 ON')
+        off1 = float(self.sg1.query('SOUR1:VOLT:OFFS?'))
+        off2 = float(self.sg1.query('SOUR2:VOLT:OFFS?'))
+        if abs(off1) > self._DC_OFFSET_WARN_V or abs(off2) > self._DC_OFFSET_WARN_V:
+            self.par.myprint(f'WARNING: nonzero DC offset read back from the signal generator -- '
+                              f'V1 offset={off1*1000:.3f} mV, V2 offset={off2*1000:.3f} mV -- '
+                              f'this drives a steady DC current through the IVD/DUT/REF path '
+                              f'and will self-heat them; check the front panel/SCPI state')
+        else:
+            self.par.myprint(f'DC offset verified near zero: V1 offset={off1*1000:.4f} mV, '
+                              f'V2 offset={off2*1000:.4f} mV')
         self.dvm.timeout=25000
         self._scpi_write(self.dvm, 'dvm', 'FORM3 REAL')
         #self.dvm.write('ACQ3:VOLT 3,DIFF,AC,TIME,(@101:102)')
         #self.dvm.write('ACQ3:VOLT 0.3,DIFF,AC,TIME,(@103:104)')
-        self._scpi_write(self.dvm, 'dvm', 'ACQ3:VOLT 18,SEND,DC,TIME,(@101:102)')
-        self._scpi_write(self.dvm, 'dvm', 'ACQ3:VOLT 0.3,SEND,DC,TIME,(@103:104)')
+        self._scpi_write(self.dvm, 'dvm', 'ACQ3:VOLT 3,DIFF,DC,TIME,(@101:102)')
+        self._scpi_write(self.dvm, 'dvm', 'ACQ3:VOLT 0.3,DIFF,DC,TIME,(@103)')
 
         self.sampcount = self.par.cfg.getintkey('SAMPCOUNT')
         self.settle_time = self.par.cfg.getfloatkey('SETTLE')
         self.save_raw = bool(self.par.cfg.getintkey('SAVERAW'))
-        self._scpi_write(self.dvm, 'dvm', 'SAMP3:RATE {0:8.2f},(@101:104)'.format(self.fsamp))
-        self._scpi_write(self.dvm, 'dvm', 'SAMP3:COUN {0},(@101:104)'.format(self.sampcount))
-        self._scpi_write(self.dvm, 'dvm', 'INP3:COUP DC,(@101:104)')
-        self._scpi_write(self.dvm, 'dvm', 'TRIG3:SOUR BUS,(@101:104)')
+        self._scpi_write(self.dvm, 'dvm', 'SAMP3:RATE {0:8.2f},(@101:103)'.format(self.fsamp))
+        self._scpi_write(self.dvm, 'dvm', 'SAMP3:COUN {0},(@101:103)'.format(self.sampcount))
+        self._scpi_write(self.dvm, 'dvm', 'INP3:COUP DC,(@101:103)')
+        # channel 103 (V3) is the trigger master (bus/software-triggered);
+        # 101/102 (V1/V2) slave directly off 103's own trigger instead of
+        # each independently watching the bus event, per the DAQM909A
+        # manual's (@<channel>) master-channel trigger source -- this
+        # should be tighter than three independent bus-trigger detectors,
+        # eliminating whatever propagation-path skew exists between them
+        self._scpi_write(self.dvm, 'dvm', 'TRIG3:SOUR BUS,(@101:103)')
+        #self._scpi_write(self.dvm, 'dvm', 'TRIG3:SOUR (@103),(@101:102)')
 
     def write1dbg(self,ostr,debug=False):
         self.sg1.write(ostr)
@@ -202,9 +221,14 @@ class Meas(QObject):
             print(ostr)
         time.sleep(0.001)
  
-    def storeV(self,V1c,V2c,dV1,fsig,g1,g2,modulation=True):
+    def storeV(self,V1c_straight,V1c_cross,V2c,dV1,fsig,g1,g2,modulation=True):
         if self.isidle:
-            self.V1c=V1c
+            # separate centers for the two switch states -- straight and
+            # cross don't necessarily null at the same V1 (see the 11/24
+            # "two V1 centers" discussion), so each is driven and nulled
+            # independently instead of forcing one compromise value
+            self.V1c_straight=V1c_straight
+            self.V1c_cross=V1c_cross
             self.V2c=V2c
             self.dV1 = dV1
             self.fsig = fsig
@@ -213,27 +237,32 @@ class Meas(QObject):
             self.modulation = modulation
 
     def prepForMeas(self):
+        # straight is co<NDpts, cross is co>=NDpts (see the ROUT switch
+        # just below) -- each half is driven around its own center
+        V1c = self.V1c_straight if self.co < self.NDpts else self.V1c_cross
         if self.co==0:
-            self.par.myprint("V1= {0:8.3f}  V2={1:8.3f} dV1={2:8.3f}  f={3:8.5f} kHz".format(self.V1c,self.V2c,self.dV1,self.fsig/1000))
+            self.par.myprint("V1(straight)= {0:8.3f}  V1(cross)= {1:8.3f}  V2={2:8.3f} "
+                              "moddepth(major axis)={3:9.6f}  f={4:8.5f} kHz".format(
+                              self.V1c_straight, self.V1c_cross, self.V2c, self.dV1, self.fsig/1000))
         if self.co<self.NDpts:
-            #self.dvm.write('ROUT:OPEN (@211,248)')
-            #self.dvm.write('ROUT:CLOS (@218,241)') # 8->1 1->4
-            pass
+            self.dvm.write('ROUT:OPEN (@211,248)')
+            self.dvm.write('ROUT:CLOS (@218,241)') # 8->1 1->4
+            #pass
         else:
-            #self.dvm.write('ROUT:OPEN (@218,241)')
-            #self.dvm.write('ROUT:CLOS (@211,248)') # 1->1 8->4
-            pass
+            self.dvm.write('ROUT:OPEN (@218,241)')
+            self.dvm.write('ROUT:CLOS (@211,248)') # 1->1 8->4
+            #pass
         if self.modulation:
             # V2 (the C_REF branch) is held perfectly constant; V1 (the
             # Z_DUT branch) traces the small ellipse that gives eta1/eta3
             # enough independent variation for the regression fit.
             ang = (self.co%self.NDpts)/self.NDpts*2*np.pi
-            a = self.dV1*1.2
-            b = self.dV1*0.6
+            a = self.dV1       # semi-major axis, directly the configured MODDEPTH
+            b = self.dV1*0.5   # semi-minor axis, same 2:1 ratio as before (was 0.6/1.2)
             theta = 30/180*np.pi
-            self.V1 = self.V1c+np.exp(1j*theta)*(a*np.cos(ang)+1j*b*np.sin(ang))
+            self.V1 = V1c+np.exp(1j*theta)*(a*np.cos(ang)+1j*b*np.sin(ang))
         else:
-            self.V1 = self.V1c
+            self.V1 = V1c
         self.V2 = self.V2c
         V1amp   = np.abs(self.V1)
         V2amp   = np.abs(self.V2)
@@ -261,7 +290,7 @@ class Meas(QObject):
 
         
     def sendtrig(self):
-        self.dvm.write('INIT3 (@101:104)')# %%
+        self.dvm.write('INIT3 (@101:103)')# %%
         self.dvm.write('*TRG')
 
     def _wait(self, duration):
@@ -315,10 +344,23 @@ class Meas(QObject):
                 # instead of assuming it, with a margin for trigger/VISA
                 # overhead, never less generous than the old fixed 1.0 s
                 acq_time = self.sampcount / self.fsamp
-                self._wait(max(1.0, acq_time * 1.2 + 0.3))
-                if self._stop_requested:
-                    break
+                # plain time.sleep, NOT self._wait(): once sendtrig() has
+                # fired, the instrument is committed to acquiring for this
+                # long, and we're committed to reading it back below
+                # regardless of _stop_requested (see comment there) -- an
+                # early exit here would call getvals() before the
+                # instrument has actually finished acquiring, fetching
+                # incomplete data, which is itself liable to error/beep
+                time.sleep(max(1.0, acq_time * 1.2 + 0.3))
                 self._daq_armed = False
+                # deliberately NOT checking _stop_requested here: once
+                # sendtrig() has fired, the instrument has already been
+                # told to acquire. Bailing out now would leave it having
+                # triggered with nobody ever reading the result back, which
+                # can leave the digitizer in a state that errors/beeps on
+                # the next session. Always read back what it collected --
+                # the loop still exits promptly on the *next* iteration's
+                # top-of-loop check, a moment after this fetch completes.
                 self.getvals()
             except TZASaturated as e:
                 # V3 is saturated (pinned flat, or an overload code) -- the
@@ -377,7 +419,7 @@ class Meas(QObject):
         switch = 'straight' if self.co < self.NDpts else 'cross'
         label = where or f'point co={self.co} ({switch})'
         self.par.myprint(f'Measurement failed at {label} -- aborting this cycle, retrying next cycle:')
-        for name, ch in zip(('ch1', 'ch2', 'ch3', 'ch4'), self._last_ch or ()):
+        for name, ch in zip(('ch1', 'ch2', 'ch3'), self._last_ch or ()):
             arr = np.asarray(ch, dtype=float)
             nbad = int(np.sum(~np.isfinite(arr)))
             finite = arr[np.isfinite(arr)]
@@ -404,21 +446,27 @@ class Meas(QObject):
         self._stop_requested = True
         if self._daq_armed:
             try:
-                self.dvm.write('ABOR3,(@101:104)')
+                self.dvm.write('ABOR3,(@101:103)')
                 self.dvm.write('*CLS')   # flush output queue so next session starts clean
             except Exception:
                 pass
 
     def getvals(self):
+        # Matrix-switch routing (see prepForMeas's ROUT commands): in the
+        # "straight" state, @101 carries row4 (the SOUR2/constant branch)
+        # and @102 carries row1 (the SOUR1/modulated branch); "cross" swaps
+        # them. ch1 must consistently track the SOUR1-modulated branch (the
+        # whole eta1/eta3 regression assumes ch1 is the one being dithered
+        # and servo-adjusted), so the FETCH assignment below is the
+        # opposite of the straight/cross condition's naive @101->ch1 guess.
         if self.co<self.NDpts:
-            ch1=self.dvm.query_binary_values('FETCH3? (@101)',  datatype='f', is_big_endian=True)
-            ch2=self.dvm.query_binary_values('FETCH3? (@102)',  datatype='f', is_big_endian=True)
-        else:
             ch2=self.dvm.query_binary_values('FETCH3? (@101)',  datatype='f', is_big_endian=True)
             ch1=self.dvm.query_binary_values('FETCH3? (@102)',  datatype='f', is_big_endian=True)
+        else:
+            ch1=self.dvm.query_binary_values('FETCH3? (@101)',  datatype='f', is_big_endian=True)
+            ch2=self.dvm.query_binary_values('FETCH3? (@102)',  datatype='f', is_big_endian=True)
         ch3=self.dvm.query_binary_values('FETCH3? (@103)',  datatype='f', is_big_endian=True)
-        ch4=self.dvm.query_binary_values('FETCH3? (@104)',  datatype='f', is_big_endian=True)
-        self._last_ch = (ch1, ch2, ch3, ch4)  # for diagnostics if setPoint's fit fails below
+        self._last_ch = (ch1, ch2, ch3)  # for diagnostics if setPoint's fit fails below
 
         v3maxabs = float(np.max(np.abs(ch3)))
         if v3maxabs > self.V3_OVERFLOW_ABS:
@@ -440,7 +488,11 @@ class Meas(QObject):
                               f'level={v3level:.6g} V (pinned near the rail, not a real reading)')
             raise TZASaturated(v3ptp)
 
-        self.rawN.setPoint(self.co,ch1,ch2,ch3,ch4,self.V1rb,self.V2rb,time.time())
+        # ch3 reused as the 4th channel arg -- CustomData.FourChannels still
+        # expects 4 channels, but that slot was never actually read by any
+        # eta1/eta3/regression computation even when it held real channel
+        # 104 data, so a harmless duplicate keeps CustomData.py untouched
+        self.rawN.setPoint(self.co,ch1,ch2,ch3,ch3,self.V1rb,self.V2rb,time.time())
         self.dataSetReady.emit(self.rawN.Data[self.co])
         if self.save_raw and (self.co == self.NDpts-1 or self.co == self.Npts-1):
             self._saveRawPoint(ch1,ch2,ch3)

@@ -65,18 +65,19 @@ def main():
     meas = Meas(QMutex(), parent, NDpts=1)
 
     # same V1/V2/fsig/modulation the GUI would use for the *current* ini
-    # settings -- V2's amplitude isn't persisted to the ini (it's always
-    # recomputed fresh by R2FLight.pyw's _compute_balance_v1v2() at Start),
-    # so 6.0 V here matches that same standing convention
+    # settings -- V2AMPSTART is the same starting point R2FLight.pyw's
+    # _compute_balance_v1v2() uses at Start (V2's actual amplitude isn't
+    # itself persisted, since that method may step it down from here)
     fsig  = cfg.getfloatkey('FSIG')
     v1amp = cfg.getfloatkey('V1AMP')
     v1ang = cfg.getfloatkey('V1ANG')
     v2ang = cfg.getfloatkey('V2ANG')
-    v2amp = 6.0
+    v2amp = cfg.getfloatkey('V2AMPSTART')
     modulation = not bool(cfg.getintkey('MODOFF'))
     V1c = v1amp * np.exp(1j * np.deg2rad(v1ang))
     V2c = v2amp * np.exp(1j * np.deg2rad(v2ang))
-    meas.storeV(V1c, V2c, dV1=0.01, fsig=fsig, g1=1, g2=1, modulation=modulation)
+    moddepth = cfg.getfloatkey('MODDEPTH')
+    meas.storeV(V1c, V2c, dV1=moddepth, fsig=fsig, g1=1, g2=1, modulation=modulation)
 
     parent.myprint(f'fsig={fsig:g} Hz  sampcount={meas.sampcount}  fsamp={meas.fsamp}  '
                     f'V1={V1c.real:+.4f}{V1c.imag:+.4f}j  V2={V2c.real:+.4f}{V2c.imag:+.4f}j  '
@@ -108,11 +109,11 @@ def main():
             # same channel-swap convention as Meas.getvals(): the relay
             # physically swaps which channel (101/102) sees which branch
             if meas.co < meas.NDpts:
-                ch1 = meas.dvm.query_binary_values('FETCH3? (@101)', datatype='f', is_big_endian=True)
-                ch2 = meas.dvm.query_binary_values('FETCH3? (@102)', datatype='f', is_big_endian=True)
-            else:
                 ch2 = meas.dvm.query_binary_values('FETCH3? (@101)', datatype='f', is_big_endian=True)
                 ch1 = meas.dvm.query_binary_values('FETCH3? (@102)', datatype='f', is_big_endian=True)
+            else:
+                ch1 = meas.dvm.query_binary_values('FETCH3? (@101)', datatype='f', is_big_endian=True)
+                ch2 = meas.dvm.query_binary_values('FETCH3? (@102)', datatype='f', is_big_endian=True)
             ch1 = np.asarray(ch1, dtype=float)
             ch2 = np.asarray(ch2, dtype=float)
 
