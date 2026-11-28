@@ -3,3 +3,8 @@ __pycache__/
 .vscode
 R2FNw_errlog_*
 .claude/
+# live run state (V1 centers, moddepth, TZA gain, ...) -- the program
+# rewrites this every cycle, so tracking it made every run's git-dirty
+# check report "uncommitted changes" regardless of whether the CODE had
+# changed. See src/R2FLight.ini.example for a starting point.
+src/R2FLight.ini

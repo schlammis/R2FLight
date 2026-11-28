@@ -67,10 +67,17 @@ def _git_version_info():
         commit = subprocess.check_output(
             ['git', 'rev-parse', '--short=12', 'HEAD'],
             cwd=repo_dir, stderr=subprocess.DEVNULL, text=True, timeout=5).strip()
-        dirty = bool(subprocess.check_output(
-            ['git', 'status', '--porcelain'],
-            cwd=repo_dir, stderr=subprocess.DEVNULL, text=True, timeout=5).strip())
-        return commit, dirty
+        # restricted to tracked *.py/*.pyw -- R2FLight.ini used to be tracked
+        # too, and the program rewrites it every cycle (V1 centers,
+        # moddepth), so an unrestricted `git status --porcelain` reported
+        # "dirty" on every single run regardless of whether the CODE had
+        # changed. The ini is untracked now (see .gitignore), but keep this
+        # scoped to code anyway in case something else ever gets tracked
+        # that the program itself writes to.
+        dirty_out = subprocess.check_output(
+            ['git', 'status', '--porcelain', '--untracked-files=no', '--', '*.py', '*.pyw'],
+            cwd=repo_dir, stderr=subprocess.DEVNULL, text=True, timeout=5).strip()
+        return commit, bool(dirty_out)
     except Exception:
         return 'unknown', None
 
@@ -277,10 +284,13 @@ class MainWindow(QMainWindow):
         self._setup_ui()
         self.myprint("Welcome to R2FNw")
         self._git_commit, self._git_dirty = _git_version_info()
-        if self._git_dirty:
+        if self._git_dirty is None:
+            self.myprint(f'WARNING: running from git commit {self._git_commit} -- dirty state '
+                         f'unknown (git not found on PATH?); can\'t confirm this is committed code')
+        elif self._git_dirty:
             self.myprint(f'WARNING: running from git commit {self._git_commit} WITH UNCOMMITTED '
-                         f'CHANGES -- this exact code can\'t be reproduced later from git alone; '
-                         f'commit before starting a measurement campaign')
+                         f'CODE CHANGES -- this exact code can\'t be reproduced later from git '
+                         f'alone; commit before starting a measurement campaign')
         else:
             self.myprint(f'Running from git commit {self._git_commit} (clean checkout)')
         if self.tza is None:
@@ -804,23 +814,31 @@ class MainWindow(QMainWindow):
             # switch-averaged), tagged with which switch state it was taken in
             n = len(self.rData.ats)
             switch = (np.arange(n) >= n // 2).astype(float)  # 0 = straight, 1 = cross
+            # column order: ts, fsig_fit, switch, V1, V2, V3, TZAgain -- same
+            # positions (0-9) every existing RFL.py reads by index -- then
+            # the new moddepth/V1sent columns appended at the end (10-12)
             dat = np.vstack((
                 self.rData.ats,
                 np.ones(n) * self.rData.Res["fsig_fit"],
                 switch,
-                np.ones(n) * moddepth_before,
-                np.real(self.rData.ctrl[:, 0]), np.imag(self.rData.ctrl[:, 0]),
                 np.real(self.rData.raw8[:, 0]), np.imag(self.rData.raw8[:, 0]),
                 np.real(self.rData.raw8[:, 1]), np.imag(self.rData.raw8[:, 1]),
                 np.real(self.rData.raw8[:, 2]), np.imag(self.rData.raw8[:, 2]),
-                np.ones(n) * tza_gain)).T
+                np.ones(n) * tza_gain,
+                np.ones(n) * moddepth_before,
+                np.real(self.rData.ctrl[:, 0]), np.imag(self.rData.ctrl[:, 0]))).T
 
             try:
                 with self._open_with_retry(os.path.join(self.yyyymmdir, self.rawfn), "a") as file:
                     for l in dat:
+                        # l[3:9] = V1/V2/V3 (Re/Im), l[9] = TZAgain, l[10:13]
+                        # = moddepth/V1sent (Re/Im) -- see the dat/header
+                        # comments above
                         s = (f'{l[0]:10.0f} {l[1]:18.8f} {l[2]:3.0f} '
-                             + ''.join(f'{c:18.8f} ' for c in l[3:-1])
-                             + f'{l[-1]:3.0f}' + '\n')
+                             + ''.join(f'{c:18.8f} ' for c in l[3:9])
+                             + f'{l[9]:3.0f} '
+                             + ''.join(f'{c:18.8f} ' for c in l[10:12])
+                             + f'{l[12]:18.8f}' + '\n')
                         file.write(s)
             except PermissionError as e:
                 self.myprint(f'WARNING: could not write to {self.rawfn} ({e}) -- skipping these lines')
@@ -1253,10 +1271,14 @@ class MainWindow(QMainWindow):
         ref_type, ref_value = CustomData.IMPEDANCE_PRESETS[ref_preset]
         dut_type, dut_value = CustomData.IMPEDANCE_PRESETS[dut_preset]
         prefactor = self._nominal_ratio_prefactor()
+        if self._git_dirty is None:
+            git_clause = ' (dirty state unknown -- git unavailable)\n'
+        elif self._git_dirty:
+            git_clause = ' (UNCOMMITTED CODE CHANGES -- not reproducible from git alone)\n'
+        else:
+            git_clause = ' (clean checkout)\n'
         setup_header = (f'# {self.run_title}\n'
-                         f'# git commit: {self._git_commit}'
-                         + (' (UNCOMMITTED CHANGES -- not reproducible from git alone)\n'
-                            if self._git_dirty else ' (clean checkout)\n')
+                         f'# git commit: {self._git_commit}' + git_clause
                          + f'# REF: {ref_preset} ({ref_type}, {ref_value:.6e})   '
                          f'DUT: {dut_preset} ({dut_type}, {dut_value:.6e}, nominal)   '
                          f'ratio: {abs(prefactor):g}:1   '
@@ -1272,14 +1294,23 @@ class MainWindow(QMainWindow):
                          'Re(Z)', 'Im(Z)', 'Re(Y)', 'Im(Y)', 'alpha/ppm', 'beta/ppm']) + '\n')
         with self._open_with_retry(os.path.join(self.yyyymmdir, self.rawfn), "w") as file:
             file.write(setup_header)
+            # V1/V2/V3/TZAgain stay at the SAME columns (3-9) RFL.py already
+            # reads by fixed position (paperfiles, 202610, and any other
+            # frozen copy) -- the new columns are appended at the end,
+            # after TZAgain, instead of being inserted before V1 like the
+            # first cut of this did, which silently shifted V1/V2/V3 over
+            # and would have fed moddepth into RFL.py as Re(V1).
             file.write('#' + f'{"ts":>9} ' + f'{"fsig_fit/Hz":>18} ' + f'{"switch":>3} '
                         + ''.join(f'{h:>18} ' for h in
-                        ['moddepth', 'Re(V1c)', 'Im(V1c)', 'Re(V1)', 'Im(V1)',
-                         'Re(V2)', 'Im(V2)', 'Re(V3)', 'Im(V3)'])
-                        + f'{"TZAgain":>3}'
-                        + '  (switch: 0=straight, 1=cross; moddepth = fraction of |V1c| commanded '
-                          'as this point\'s ellipse dither; V1c = commanded V1 center for this '
-                          'point (straight or cross); TZAgain: 1-6 = V1-V6)\n')
+                        ['Re(V1)', 'Im(V1)', 'Re(V2)', 'Im(V2)', 'Re(V3)', 'Im(V3)'])
+                        + f'{"TZAgain":>3} '
+                        + ''.join(f'{h:>18} ' for h in ['moddepth', 'Re(V1sent)'])
+                        + f'{"Im(V1sent)":>18}'
+                        + '  (switch: 0=straight, 1=cross; TZAgain: 1-6 = V1-V6; moddepth = '
+                          'fraction of |V1| commanded as this point\'s ellipse dither; V1sent = '
+                          'generator readback of V1 actually sent for this point, including '
+                          'dither -- NOT the switch-state center, which is the mean over all '
+                          '8 points)\n')
 
     def _on_start_clicked(self):
         if self._armed:
