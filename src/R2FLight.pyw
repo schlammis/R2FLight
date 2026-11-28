@@ -1,5 +1,6 @@
 import os,sys
 import re
+import subprocess
 import traceback
 import ctypes
 import datetime
@@ -50,6 +51,28 @@ from PyQt5.QtWidgets import (
     QComboBox,
     QInputDialog,
 )
+
+
+def _git_version_info():
+    """(short commit hash, dirty) for the checkout this file lives in, or
+    ('unknown', None) if git isn't available or this isn't a checkout (e.g.
+    a zipped release copy) -- recorded in run/raw file headers and the
+    startup log so a given run can always be traced back to the exact code
+    that took it, including whether that code had uncommitted changes.
+    Needed because the October version of the balancing algorithm was never
+    committed, which meant there was no way to revert to it once the
+    November rewrite turned out worse for a few days."""
+    repo_dir = os.path.dirname(os.path.abspath(__file__))
+    try:
+        commit = subprocess.check_output(
+            ['git', 'rev-parse', '--short=12', 'HEAD'],
+            cwd=repo_dir, stderr=subprocess.DEVNULL, text=True, timeout=5).strip()
+        dirty = bool(subprocess.check_output(
+            ['git', 'status', '--porcelain'],
+            cwd=repo_dir, stderr=subprocess.DEVNULL, text=True, timeout=5).strip())
+        return commit, dirty
+    except Exception:
+        return 'unknown', None
 
 
 class MainWindow(QMainWindow):
@@ -123,20 +146,28 @@ class MainWindow(QMainWindow):
     # new regime needs fresh exploration.
     _V1_PROBE_DECAY = 0.95
     _V1_PROBE_MIN_FRAC = 0.1
+    # MODDEPTH is a fraction of |V1| (each switch state's own V1 center),
+    # not an absolute volts figure -- see the storeV call site below, which
+    # multiplies it by that state's own |V1c| to get the actual ellipse
+    # dither in volts. This keeps the *relative* dither the same across
+    # comparisons with very different V1 magnitudes; before this, the same
+    # absolute-volts floor/ceiling landed at ~1e-3 of V1 for some
+    # comparisons and ~2e-3 for others, purely because V1 itself differed.
+    #
     # absolute lower bound on MODDEPTH, enforced both on manual config-tab
     # edits and as the per-run auto-shrink floor (see _on_start_clicked) --
     # below this the dither is too small for the eta1/eta3 regression to see
-    # over noise (confirmed 11/24: stuck at 0.00024 V -- 50x below this --
-    # produced a degenerate, near-1D eta3 scatter and a wildly noisy fit)
+    # over noise (confirmed 11/24, back when MODDEPTH was still in volts:
+    # stuck at 0.00024 V -- 50x below the floor at the time -- produced a
+    # degenerate, near-1D eta3 scatter and a wildly noisy fit)
     _MODDEPTH_ABS_MIN = 0.1 * R2FConfig.CFG.std['MODDEPTH']
-    # upper bound on MODDEPTH, scaled to how large V1 itself currently is.
-    # 0.012 V (the default) is a sensible dither when V1 is several volts,
-    # as in the 11/24 run -- but the same absolute dither would be a much
-    # larger, proportionally riskier swing once V1 drops below ~1 V, so use
-    # a 10x smaller ceiling down there (see _moddepth_ceiling()).
-    _MODDEPTH_CEIL_HIGH = 0.012
-    _MODDEPTH_CEIL_LOW = 0.0012
-    _MODDEPTH_CEIL_VTHRESH = 1.0
+    # upper bound on MODDEPTH -- a single constant now that MODDEPTH is
+    # itself already normalized to V1's size, rather than the old two-tier
+    # ceiling that depended on how large V1 happened to be (see
+    # _moddepth_ceiling()). Equal to the shipped default: there's no
+    # headroom to grow the dither beyond the design point, only room to
+    # shrink for TZA/DVM headroom and grow back up to here.
+    _MODDEPTH_CEIL_FRAC = R2FConfig.CFG.std['MODDEPTH']
     # how many consecutive cycles must have a stable TZA gain and a
     # well-centered (zero-straddling) ellipse before run*.dat/raw*.dat start
     # recording -- keeps the gain-hunting/servo burn-in out of the saved files
@@ -245,6 +276,13 @@ class MainWindow(QMainWindow):
 
         self._setup_ui()
         self.myprint("Welcome to R2FNw")
+        self._git_commit, self._git_dirty = _git_version_info()
+        if self._git_dirty:
+            self.myprint(f'WARNING: running from git commit {self._git_commit} WITH UNCOMMITTED '
+                         f'CHANGES -- this exact code can\'t be reproduced later from git alone; '
+                         f'commit before starting a measurement campaign')
+        else:
+            self.myprint(f'Running from git commit {self._git_commit} (clean checkout)')
         if self.tza is None:
             self.myprint("WARNING: TZA amplifier not found on any COM port")
         self.myprint(f'auto-increase TZA gain: {"ON" if self.cbAutoTZA.isChecked() else "OFF"}')
@@ -540,23 +578,22 @@ class MainWindow(QMainWindow):
                 continue
             if kind == 'float':
                 if key == 'MODDEPTH':
+                    # MODDEPTH is a fraction of |V1|, not absolute volts --
+                    # see the class-level comment above _MODDEPTH_ABS_MIN
                     old_val = self.cfg.getfloatkey('MODDEPTH')
                     if val < self._MODDEPTH_ABS_MIN:
-                        self.myprint(f'Config: MODDEPTH {val:g} V is below the minimum useful dither '
-                                     f'({self._MODDEPTH_ABS_MIN:.5f} V) -- clamped up instead')
+                        self.myprint(f'Config: MODDEPTH {val*100:.4f}% of |V1| is below the minimum '
+                                     f'useful dither ({self._MODDEPTH_ABS_MIN*100:.4f}%) -- clamped up instead')
                         val = self._MODDEPTH_ABS_MIN
                     ceiling = self._moddepth_ceiling()
                     if val > ceiling:
-                        self.myprint(f'Config: MODDEPTH {val:g} V exceeds the {ceiling:.5f} V ceiling for '
-                                     f'the current V1 amplitude -- clamped down instead')
+                        self.myprint(f'Config: MODDEPTH {val*100:.4f}% of |V1| exceeds the '
+                                     f'{ceiling*100:.4f}% ceiling -- clamped down instead')
                         val = ceiling
-                    # the signal generator is only ever sent SOUR1:VOLT to 4
-                    # decimals (see Meas3.prepForMeas), so finer precision
-                    # here is meaningless
-                    val = round(val, 4)
+                    val = round(val, 6)
                     if val != old_val:
-                        self.myprint(f'MODDEPTH manually changed from {old_val:.5f} V to '
-                                     f'{val:.5f} V (config tab)')
+                        self.myprint(f'MODDEPTH manually changed from {old_val*100:.4f}% to '
+                                     f'{val*100:.4f}% of |V1| (config tab)')
                 self.cfg.setfloatkey(key, val)
             else:
                 self.cfg.setintkey(key, val)
@@ -611,9 +648,14 @@ class MainWindow(QMainWindow):
                 self._v1_probe_scale_straight = 1.0
                 self._v1_probe_scale_cross = 1.0
 
-            probe_size = self._V1_PROBE_SIZE_FRAC * self.cfg.getfloatkey('MODDEPTH')
-            probe_straight = probe_size * self._v1_probe_scale_straight * np.exp(1j * self._v1_probe_angle_straight)
-            probe_cross = probe_size * self._v1_probe_scale_cross * np.exp(1j * self._v1_probe_angle_cross)
+            # MODDEPTH is a fraction of |V1|, so the probe (added directly
+            # to V1, in volts) needs each state's own |V1| to convert --
+            # same reasoning as the storeV call site below.
+            moddepth_frac = cur_moddepth
+            probe_size_straight = self._V1_PROBE_SIZE_FRAC * moddepth_frac * self.v1amp_straight
+            probe_size_cross = self._V1_PROBE_SIZE_FRAC * moddepth_frac * self.v1amp_cross
+            probe_straight = probe_size_straight * self._v1_probe_scale_straight * np.exp(1j * self._v1_probe_angle_straight)
+            probe_cross = probe_size_cross * self._v1_probe_scale_cross * np.exp(1j * self._v1_probe_angle_cross)
             self._v1_probe_angle_straight += self._V1_PROBE_ANGLE_STEP
             self._v1_probe_angle_cross += self._V1_PROBE_ANGLE_STEP
             self._v1_probe_scale_straight = max(self._v1_probe_scale_straight * self._V1_PROBE_DECAY,
@@ -673,9 +715,9 @@ class MainWindow(QMainWindow):
                 self.myprint(f'V3 modulation ({v3_fluct_peak:.3g} V) is below '
                               f'{self._MODDEPTH_MIN_SNR:g}x the single-point fit noise '
                               f'({v3_err_pt:.3g} V) -- the eta1/eta3 regression is noise-starved; '
-                              f'increasing modulation depth from {moddepth_before:.5f} V to '
-                              f'{new_moddepth:.5f} V'
-                              + (f' (capped at {ceiling:.5f} V for the current V1 amplitude)'
+                              f'increasing modulation depth from {moddepth_before*100:.4f}% to '
+                              f'{new_moddepth*100:.4f}% of |V1|'
+                              + (f' (capped at the {ceiling*100:.4f}% ceiling)'
                                  if moddepth_before * grow > ceiling else ''))
                 self._set_moddepth(new_moddepth)
                 # moddepth_before deliberately left at the pre-growth value:
@@ -714,14 +756,14 @@ class MainWindow(QMainWindow):
                             self.myprint(f'V3 raw peak ({v3_peak:.4g} V) would exceed '
                                           f'{self._TZA_AUTOSTEP_THRESHOLD:g} V after the next gain step -- '
                                           f'reducing modulation depth (major axis) from '
-                                          f'{moddepth_before:.5f} V to {new_moddepth:.5f} V '
+                                          f'{moddepth_before*100:.4f}% to {new_moddepth*100:.4f}% of |V1| '
                                           f'to allow a higher TZA gain next cycle')
                             self._set_moddepth(new_moddepth)
                         else:
                             self.myprint(f'V3 raw peak ({v3_peak:.4g} V) would exceed '
                                           f'{self._TZA_AUTOSTEP_THRESHOLD:g} V after the next gain step, but '
-                                          f'modulation depth is already at its floor ({self._moddepth_floor:.5f} V) '
-                                          f'-- holding TZA gain')
+                                          f'modulation depth is already at its floor '
+                                          f'({self._moddepth_floor*100:.4f}% of |V1|) -- holding TZA gain')
                     else:
                         self.myprint(f'V3 fluctuation is small but its raw peak ({v3_peak:.4g} V, likely a '
                                       f'not-yet-centered offset) would exceed {self._TZA_AUTOSTEP_THRESHOLD:g} V '
@@ -766,6 +808,8 @@ class MainWindow(QMainWindow):
                 self.rData.ats,
                 np.ones(n) * self.rData.Res["fsig_fit"],
                 switch,
+                np.ones(n) * moddepth_before,
+                np.real(self.rData.ctrl[:, 0]), np.imag(self.rData.ctrl[:, 0]),
                 np.real(self.rData.raw8[:, 0]), np.imag(self.rData.raw8[:, 0]),
                 np.real(self.rData.raw8[:, 1]), np.imag(self.rData.raw8[:, 1]),
                 np.real(self.rData.raw8[:, 2]), np.imag(self.rData.raw8[:, 2]),
@@ -906,9 +950,18 @@ class MainWindow(QMainWindow):
 
         V1_straight = self.v1amp_straight*np.exp(1j*np.deg2rad(self.v1ang_straight))
         V1_cross = self.v1amp_cross*np.exp(1j*np.deg2rad(self.v1ang_cross))
-        V2, dV, g1, g2 = self._v2_complex(), self.cfg.getfloatkey('MODDEPTH'), 1, 1
+        V2 = self._v2_complex()
+        # MODDEPTH is a fraction of |V1|, not absolute volts -- multiply by
+        # each switch state's own V1 amplitude so the *relative* dither is
+        # the same for both, even when straight and cross don't share the
+        # same |V1| (see the class-level comment above _MODDEPTH_ABS_MIN)
+        moddepth_frac = self.cfg.getfloatkey('MODDEPTH')
+        dV_straight = moddepth_frac * self.v1amp_straight
+        dV_cross = moddepth_frac * self.v1amp_cross
+        g1, g2 = 1, 1
         modulation = not self.cbModOff.isChecked()
-        self.mydvm.storeV(V1_straight, V1_cross, V2, dV, self.fsig, g1, g2, modulation=modulation)
+        self.mydvm.storeV(V1_straight, V1_cross, V2, dV_straight, dV_cross,
+                           self.fsig, g1, g2, modulation=modulation)
 
         self.mydvm.dataReady.connect(self.onNewData)
         self.mydvm.dataSetReady.connect(self.onNewSet)
@@ -1007,19 +1060,19 @@ class MainWindow(QMainWindow):
         return fit_result, np.abs(V1_new), np.degrees(np.angle(V1_new))
 
     def _moddepth_ceiling(self):
-        """Upper bound on MODDEPTH for right now, based on whichever of the
-        two V1 centers is currently smaller (the more conservative choice,
-        since both states share one MODDEPTH)."""
-        v1amp = min(self.v1amp_straight, self.v1amp_cross)
-        return (self._MODDEPTH_CEIL_HIGH if v1amp >= self._MODDEPTH_CEIL_VTHRESH
-                else self._MODDEPTH_CEIL_LOW)
+        """Upper bound on MODDEPTH (a fraction of |V1|) -- a single constant,
+        since normalizing to V1's own size already removes the reason the
+        old ceiling needed to depend on how large V1 was."""
+        return self._MODDEPTH_CEIL_FRAC
 
     def _set_moddepth(self, value):
-        """Set MODDEPTH, rounded to 4 decimal places -- the signal generator
-        is only ever sent SOUR1:VOLT to 4 decimals (see Meas3.prepForMeas),
-        so any finer precision in the config is meaningless and just adds
-        noise to the log/config-tab readout."""
-        self.cfg.setfloatkey('MODDEPTH', round(value, 4))
+        """Set MODDEPTH (a fraction of |V1|), rounded to 6 decimal places.
+        Unlike the old volts-based MODDEPTH, this isn't tied directly to the
+        signal generator's own decimal precision (see Meas3.prepForMeas --
+        it's sent to 6 decimals too, but only after being multiplied by
+        |V1|), so round a bit finer than before to avoid that multiplication
+        losing resolution for a small MODDEPTH on a large V1."""
+        self.cfg.setfloatkey('MODDEPTH', round(value, 6))
 
     def _on_tza_gain(self, gain_id):
         self._apply_tza_gain(gain_id)
@@ -1201,7 +1254,10 @@ class MainWindow(QMainWindow):
         dut_type, dut_value = CustomData.IMPEDANCE_PRESETS[dut_preset]
         prefactor = self._nominal_ratio_prefactor()
         setup_header = (f'# {self.run_title}\n'
-                         f'# REF: {ref_preset} ({ref_type}, {ref_value:.6e})   '
+                         f'# git commit: {self._git_commit}'
+                         + (' (UNCOMMITTED CHANGES -- not reproducible from git alone)\n'
+                            if self._git_dirty else ' (clean checkout)\n')
+                         + f'# REF: {ref_preset} ({ref_type}, {ref_value:.6e})   '
                          f'DUT: {dut_preset} ({dut_type}, {dut_value:.6e}, nominal)   '
                          f'ratio: {abs(prefactor):g}:1   '
                          f'result = {self._format_prefactor(prefactor)}*(1+alpha+j*beta), '
@@ -1218,9 +1274,12 @@ class MainWindow(QMainWindow):
             file.write(setup_header)
             file.write('#' + f'{"ts":>9} ' + f'{"fsig_fit/Hz":>18} ' + f'{"switch":>3} '
                         + ''.join(f'{h:>18} ' for h in
-                        ['Re(V1)', 'Im(V1)', 'Re(V2)', 'Im(V2)', 'Re(V3)', 'Im(V3)'])
+                        ['moddepth', 'Re(V1c)', 'Im(V1c)', 'Re(V1)', 'Im(V1)',
+                         'Re(V2)', 'Im(V2)', 'Re(V3)', 'Im(V3)'])
                         + f'{"TZAgain":>3}'
-                        + '  (switch: 0=straight, 1=cross; TZAgain: 1-6 = V1-V6)\n')
+                        + '  (switch: 0=straight, 1=cross; moddepth = fraction of |V1c| commanded '
+                          'as this point\'s ellipse dither; V1c = commanded V1 center for this '
+                          'point (straight or cross); TZAgain: 1-6 = V1-V6)\n')
 
     def _on_start_clicked(self):
         if self._armed:
@@ -1252,8 +1311,9 @@ class MainWindow(QMainWindow):
         # the ini), which would let the floor ratchet down a little further
         # every time a new, unrelated measurement is started -- exactly what
         # silently happened across the 11/23 and 11/24 sessions, leaving
-        # MODDEPTH stuck at ~0.00024 V (down from the 0.012 V default) with
-        # no way to recover without noticing and manually overriding it.
+        # MODDEPTH stuck at ~50x below its floor (back when MODDEPTH was
+        # still in absolute volts) with no way to recover without noticing
+        # and manually overriding it.
         # (MODDEPTH itself is fully reset to the current ceiling further
         # below, once V1's amplitude for this run is known -- see
         # _compute_balance_v1v2 and the MODDEPTH reset right after it.)
@@ -1272,26 +1332,26 @@ class MainWindow(QMainWindow):
         self.myprint(banner)
 
         self._compute_balance_v1v2()
-        # Reset MODDEPTH to the ceiling for THIS run's V1 amplitude, not
-        # whatever value persisted in the ini from a previous run at a
-        # different REF/DUT/V1 operating point -- same reasoning as why TZA
-        # gain always resets to _TZA_STARTUP_GAIN here rather than carrying
-        # over. Without this, MODDEPTH can get stuck well below where it
-        # could usefully be: confirmed 11/25 -- a run left MODDEPTH shrunk
-        # to its floor (0.0012 V, for a small-V1 REF/DUT pairing), then a
-        # later run with REF/DUT swapped back to a large-V1 pairing (ceiling
-        # 0.012 V) started from that same stale 0.0012 V and stayed there
-        # for its full ~30 minute duration -- the SNR-growth safeguard below
-        # only grows MODDEPTH when the regression is actually noise-starved,
-        # which it wasn't (gain had room to compensate), so nothing ever
-        # pushed it back up on its own. _moddepth_floor (not _MODDEPTH_ABS_MIN)
-        # is skipped here: it's the shrink-for-headroom floor, not relevant
-        # until the TZA auto-step logic actually needs to shrink again.
+        # Reset MODDEPTH to the ceiling, not whatever value persisted in the
+        # ini from a previous run -- same reasoning as why TZA gain always
+        # resets to _TZA_STARTUP_GAIN here rather than carrying over.
+        # Without this, MODDEPTH can get stuck well below where it could
+        # usefully be: confirmed 11/25 (back when MODDEPTH was still in
+        # absolute volts, so the ceiling varied by REF/DUT pairing) -- a run
+        # left MODDEPTH shrunk to its floor, then a later run started from
+        # that same stale, now-inappropriately-small value and stayed there
+        # for its full ~30 minute duration, since the SNR-growth safeguard
+        # below only grows MODDEPTH when the regression is actually
+        # noise-starved, which it wasn't (gain had room to compensate), so
+        # nothing ever pushed it back up on its own. _moddepth_floor (not
+        # _MODDEPTH_ABS_MIN) is skipped here: it's the shrink-for-headroom
+        # floor, not relevant until the TZA auto-step logic actually needs
+        # to shrink again.
         ceiling = self._moddepth_ceiling()
         old_moddepth = self.cfg.getfloatkey('MODDEPTH')
-        if abs(old_moddepth - ceiling) > 1e-4:
-            self.myprint(f'MODDEPTH reset from {old_moddepth:.5f} V to the {ceiling:.5f} V ceiling '
-                         f'for the current V1 amplitude')
+        if abs(old_moddepth - ceiling) > 1e-6:
+            self.myprint(f'MODDEPTH reset from {old_moddepth*100:.4f}% to the {ceiling*100:.4f}% '
+                         f'ceiling (fraction of |V1|)')
             self._set_moddepth(ceiling)
         self._create_run_files()
         self.buStart.setEnabled(False)

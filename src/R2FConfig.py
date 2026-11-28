@@ -25,7 +25,14 @@ class CFG:
             'DUTPRESET': '1 MOhm',
             'V2AMPSTART': 5.0,
             'V1AMPMAX': 6.0,
-            'MODDEPTH': 0.012}
+            # fraction of |V1| (the switch state's own V1 center), NOT an
+            # absolute volts figure -- see R2FLight.pyw's MODDEPTH handling.
+            # Keeping it relative to V1 makes the dither comparable across
+            # comparisons with very different V1 magnitudes (W1/W2/W3 all
+            # used the same *fraction* now, instead of landing at different
+            # fractions of V1 purely because they hit the same absolute-volts
+            # floor/ceiling at different V1 sizes).
+            'MODDEPTH': 0.001}
 
     def __init__(self):
         self.fname = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'R2FLight.ini')

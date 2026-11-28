@@ -76,8 +76,12 @@ def main():
     modulation = not bool(cfg.getintkey('MODOFF'))
     V1c = v1amp * np.exp(1j * np.deg2rad(v1ang))
     V2c = v2amp * np.exp(1j * np.deg2rad(v2ang))
-    moddepth = cfg.getfloatkey('MODDEPTH')
-    meas.storeV(V1c, V2c, dV1=moddepth, fsig=fsig, g1=1, g2=1, modulation=modulation)
+    # MODDEPTH is a fraction of |V1|, not absolute volts (see R2FLight.pyw) --
+    # this tool has only one V1 center (no straight/cross split), so the same
+    # derived volts figure is passed for both of storeV's switch states.
+    moddepth_frac = cfg.getfloatkey('MODDEPTH')
+    dV1 = moddepth_frac * abs(V1c)
+    meas.storeV(V1c, V1c, V2c, dV1, dV1, fsig=fsig, g1=1, g2=1, modulation=modulation)
 
     parent.myprint(f'fsig={fsig:g} Hz  sampcount={meas.sampcount}  fsamp={meas.fsamp}  '
                     f'V1={V1c.real:+.4f}{V1c.imag:+.4f}j  V2={V2c.real:+.4f}{V2c.imag:+.4f}j  '

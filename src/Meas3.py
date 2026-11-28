@@ -206,12 +206,15 @@ class Meas(QObject):
         self._scpi_write(self.dvm, 'dvm', 'SAMP3:RATE {0:8.2f},(@101:103)'.format(self.fsamp))
         self._scpi_write(self.dvm, 'dvm', 'SAMP3:COUN {0},(@101:103)'.format(self.sampcount))
         self._scpi_write(self.dvm, 'dvm', 'INP3:COUP DC,(@101:103)')
-        # channel 103 (V3) is the trigger master (bus/software-triggered);
-        # 101/102 (V1/V2) slave directly off 103's own trigger instead of
-        # each independently watching the bus event, per the DAQM909A
-        # manual's (@<channel>) master-channel trigger source -- this
-        # should be tighter than three independent bus-trigger detectors,
-        # eliminating whatever propagation-path skew exists between them
+        # all three channels (101:103) currently watch the same bus-trigger
+        # event independently. The alternative below -- 101/102 slaving
+        # directly off 103's own trigger, per the DAQM909A manual's
+        # (@<channel>) master-channel trigger source -- would likely be
+        # tighter than three independent bus-trigger detectors, eliminating
+        # whatever propagation-path skew exists between them, but is not
+        # currently enabled. Either way, a constant skew between V3 and
+        # V1/V2 is absorbed by the complex K, so this only matters for
+        # jitter, not for the measured ratio.
         self._scpi_write(self.dvm, 'dvm', 'TRIG3:SOUR BUS,(@101:103)')
         #self._scpi_write(self.dvm, 'dvm', 'TRIG3:SOUR (@103),(@101:102)')
 
@@ -221,7 +224,7 @@ class Meas(QObject):
             print(ostr)
         time.sleep(0.001)
  
-    def storeV(self,V1c_straight,V1c_cross,V2c,dV1,fsig,g1,g2,modulation=True):
+    def storeV(self,V1c_straight,V1c_cross,V2c,dV1_straight,dV1_cross,fsig,g1,g2,modulation=True):
         if self.isidle:
             # separate centers for the two switch states -- straight and
             # cross don't necessarily null at the same V1 (see the 11/24
@@ -230,7 +233,14 @@ class Meas(QObject):
             self.V1c_straight=V1c_straight
             self.V1c_cross=V1c_cross
             self.V2c=V2c
-            self.dV1 = dV1
+            # ellipse semi-major axis, in volts, for each switch state --
+            # the caller derives these from a *fractional* MODDEPTH times
+            # that state's own |V1c|, so the relative dither is the same for
+            # both states even though V1c_straight and V1c_cross need not
+            # have the same magnitude. Meas3 itself just uses whichever
+            # already-computed volts figure applies (see prepForMeas).
+            self.dV1_straight = dV1_straight
+            self.dV1_cross = dV1_cross
             self.fsig = fsig
             self.g1 = g1
             self.g2 = g2
@@ -238,12 +248,16 @@ class Meas(QObject):
 
     def prepForMeas(self):
         # straight is co<NDpts, cross is co>=NDpts (see the ROUT switch
-        # just below) -- each half is driven around its own center
+        # just below) -- each half is driven around its own center, with
+        # its own (volts) dither amplitude -- see storeV
         V1c = self.V1c_straight if self.co < self.NDpts else self.V1c_cross
+        dV1 = self.dV1_straight if self.co < self.NDpts else self.dV1_cross
         if self.co==0:
             self.par.myprint("V1(straight)= {0:8.3f}  V1(cross)= {1:8.3f}  V2={2:8.3f} "
-                              "moddepth(major axis)={3:9.6f}  f={4:8.5f} kHz".format(
-                              self.V1c_straight, self.V1c_cross, self.V2c, self.dV1, self.fsig/1000))
+                              "moddepth(major axis): straight={3:9.6f} V  cross={4:9.6f} V  "
+                              "f={5:8.5f} kHz".format(
+                              self.V1c_straight, self.V1c_cross, self.V2c,
+                              self.dV1_straight, self.dV1_cross, self.fsig/1000))
         if self.co<self.NDpts:
             self.dvm.write('ROUT:OPEN (@211,248)')
             self.dvm.write('ROUT:CLOS (@218,241)') # 8->1 1->4
@@ -257,8 +271,8 @@ class Meas(QObject):
             # Z_DUT branch) traces the small ellipse that gives eta1/eta3
             # enough independent variation for the regression fit.
             ang = (self.co%self.NDpts)/self.NDpts*2*np.pi
-            a = self.dV1       # semi-major axis, directly the configured MODDEPTH
-            b = self.dV1*0.5   # semi-minor axis, same 2:1 ratio as before (was 0.6/1.2)
+            a = dV1       # semi-major axis, this switch state's own dither amplitude
+            b = dV1*0.5   # semi-minor axis, same 2:1 ratio as before (was 0.6/1.2)
             theta = 30/180*np.pi
             self.V1 = V1c+np.exp(1j*theta)*(a*np.cos(ang)+1j*b*np.sin(ang))
         else:
@@ -268,8 +282,13 @@ class Meas(QObject):
         V2amp   = np.abs(self.V2)
         V1phase = np.angle(self.V1)/np.pi*180
         V2phase = np.angle(self.V2)/np.pi*180
-        self.write1dbg('SOUR1:VOLT {0:8.4f}'.format(V1amp))
-        self.write1dbg('SOUR2:VOLT {0:8.4f}'.format(V2amp))
+        # sent to 6 decimals (1 uV in Vpp), not the old 4 (0.1 mV) -- a
+        # 0.0012 V-ish dither only had a handful of representable levels at
+        # 4 decimals. The readback check right below (co==0 only) reports
+        # whether the generator actually honors this finer step or just
+        # quantizes back to its old resolution regardless of what's sent.
+        self.write1dbg('SOUR1:VOLT {0:10.6f}'.format(V1amp))
+        self.write1dbg('SOUR2:VOLT {0:10.6f}'.format(V2amp))
         self.write1dbg('SOUR1:FREQ {0:8.4f}'.format(self.fsig))
         self.write1dbg('SOUR2:FREQ {0:8.4f}'.format(self.fsig))
         self.write1dbg('PHAS:SYNC')
@@ -279,6 +298,10 @@ class Meas(QObject):
         V2=float(self.sg1.query('SOUR2:VOLT?'))
         phase1=float(self.sg1.query('SOUR1:PHASE?'))
         phase2=float(self.sg1.query('SOUR2:PHASE?'))
+        if self.co == 0:
+            self.par.myprint(f'Generator amplitude resolution check: sent V1={V1amp:.6f} Vpp, '
+                              f'read back {V1:.6f} Vpp (|sent-readback|={abs(V1 - V1amp):.3g} V '
+                              f'-- compare against the old 1e-4 V/4-decimal step size)')
         self.V1rb = V1 * np.exp(1j*phase1/180*np.pi)
         self.V2rb = V2 * np.exp(1j*phase2/180*np.pi)
         self.vSet.emit(self.V1rb, self.V2rb)
