@@ -416,7 +416,7 @@ class ComplexEllipse:
 
         return x, y
 
-    def plot_elli(self,ax,ellipse_color='k',maj_color='r',min_color='b',rescale=True):
+    def plot_elli(self,ax,ellipse_color='w',maj_color='r',min_color='b',rescale=True):
         data = self.evaluate()
         ax.plot(np.real(data),np.imag(data),linestyle='-',color=ellipse_color)
         l1 = np.array([self.eta_o,self.eta_o+self.semi_major])

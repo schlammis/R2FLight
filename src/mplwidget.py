@@ -12,9 +12,19 @@ from matplotlib.figure import Figure
 
 import matplotlib.pyplot as plt
 
-plt.rcParams['axes.labelsize'] = 8  # Font size for x and y labels
-plt.rcParams['xtick.labelsize'] = 6  # Font size for x-axis tick labels
-plt.rcParams['ytick.labelsize'] = 6  # Font size for y-axis tick labels
+# Dark theme for every embedded plot (not the surrounding Qt chrome, which
+# stays native) -- easier on the eyes for long monitoring sessions in a dim
+# lab. Applied once, before any Figure/Axes is created, so it's inherited by
+# every MplCanvas automatically instead of needing to be set per-plot.
+plt.style.use('dark_background')
+
+plt.rcParams['axes.labelsize'] = 9    # Font size for x and y labels
+plt.rcParams['axes.titlesize'] = 10   # Font size for subplot titles
+plt.rcParams['xtick.labelsize'] = 7   # Font size for x-axis tick labels
+plt.rcParams['ytick.labelsize'] = 7   # Font size for y-axis tick labels
+plt.rcParams['legend.fontsize'] = 7
+plt.rcParams['grid.alpha'] = 0.3
+plt.rcParams['grid.linewidth'] = 0.5
 
 
 class MplCanvas(FigureCanvasQTAgg):
@@ -41,6 +51,10 @@ class MplCanvas(FigureCanvasQTAgg):
     def draw(self):
         self.ax1.xaxis.set_major_formatter(ticker.FormatStrFormatter(self.xfmt))
         self.ax1.yaxis.set_major_formatter(ticker.FormatStrFormatter(self.yfmt))
+        # re-applied every draw(), not just at construction, since the
+        # R2FLight.pyw plot*() methods call ax1.cla() before redrawing each
+        # cycle -- cla() wipes any grid/style set earlier
+        self.ax1.grid(True)
         self.fig.tight_layout()
         super(FigureCanvasQTAgg, self).draw()
 

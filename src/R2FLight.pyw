@@ -1522,11 +1522,15 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _shade_color(color, t):
-        """Interpolates from a light tint of `color` (t=0) to the full,
-        saturated color (t=1)."""
+        """Interpolates from a faint tint of `color` (t=0) to the full,
+        saturated color (t=1) -- early points fade toward the dark-theme
+        axes background (black) rather than toward white, so "faint early,
+        bold late" still reads correctly; fading to white would instead
+        make early points the brightest thing on screen."""
         base = np.array(to_rgb(color))
+        bg = np.array(to_rgb('black'))
         alpha = 0.15 + 0.85 * t
-        return tuple((1 - alpha) * np.ones(3) + alpha * base)
+        return tuple((1 - alpha) * bg + alpha * base)
 
     @staticmethod
     def _plot_switch_points(ax, ptsA, ptsB, color, filled=False, markersize=9):
@@ -1579,12 +1583,17 @@ class MainWindow(QMainWindow):
         self.rawplots[1, 1].canvas.ax1.plot(f1, psa1 , 'r-')
         self.rawplots[1, 1].canvas.ax1.plot(f2, psa2 ,   'g-')
         self.rawplots[1, 1].canvas.ax1.plot(f3, psa3,         'b-')
-        self.rawplots[0, 0].canvas.ax1.plot(self.t[be:en], self.rSet.Data[0].fv[be:en], 'k-')
-        self.rawplots[0, 1].canvas.ax1.plot(self.t[be:en], self.rSet.Data[1].fv[be:en], 'k-')
-        self.rawplots[1, 0].canvas.ax1.plot(self.t[be:en], self.rSet.Data[2].fv[be:en], 'k-')
+        # 'w-' (not 'k-'): a black fit overlay is invisible against the
+        # dark-theme axes background
+        self.rawplots[0, 0].canvas.ax1.plot(self.t[be:en], self.rSet.Data[0].fv[be:en], 'w-')
+        self.rawplots[0, 1].canvas.ax1.plot(self.t[be:en], self.rSet.Data[1].fv[be:en], 'w-')
+        self.rawplots[1, 0].canvas.ax1.plot(self.t[be:en], self.rSet.Data[2].fv[be:en], 'w-')
         self.rawplots[1, 1].canvas.ax1.set_xscale('log')
         self.rawplots[1, 1].canvas.ax1.set_yscale('log')
         self.rawplots[1, 1].canvas.ax1.set_title('PSA')
+        self.rawplots[0, 0].canvas.ax1.set_title('V1 (raw)')
+        self.rawplots[0, 1].canvas.ax1.set_title('V2 (raw)')
+        self.rawplots[1, 0].canvas.ax1.set_title('V3 (raw)')
 
         self._draw_grid(self.rawplots)
 
@@ -1601,9 +1610,10 @@ class MainWindow(QMainWindow):
         self.residualplots[0, 0].canvas.ax1.plot(t, res0, 'r-', linewidth=0.5)
         self.residualplots[0, 1].canvas.ax1.plot(t, res1, 'g-', linewidth=0.5)
         self.residualplots[1, 0].canvas.ax1.plot(t, res2, 'b-', linewidth=0.5)
-        for i, j in ((0, 0), (0, 1), (1, 0)):
+        for (i, j), title in (((0, 0), 'V1 residual'), ((0, 1), 'V2 residual'), ((1, 0), 'V3 residual')):
             self.residualplots[i, j].canvas.ax1.set_xlabel('sample')
             self.residualplots[i, j].canvas.ax1.set_ylabel('residual')
+            self.residualplots[i, j].canvas.ax1.set_title(title)
 
         psa1, f1 = spectral3.mypsa(res0, 1 / self.rSet.fsamp)
         psa2, f2 = spectral3.mypsa(res1, 1 / self.rSet.fsamp)
@@ -1624,15 +1634,19 @@ class MainWindow(QMainWindow):
         open vs filled is raw data vs a fitted overlay (only where both are
         plotted, e.g. eta1). Shown in a neutral gray outline so it doesn't
         itself look like a data point."""
+        # '0.6' (not the old '0.4'): a dark gray that was a muted, neutral
+        # mid-tone against a white background is too dim against the
+        # dark-theme black background -- flipped to the lighter gray that
+        # keeps the same "neutral, not a data point" contrast either way.
         handles = [
             Line2D([], [], marker='o', linestyle='None', markerfacecolor='none',
-                   markeredgecolor='0.4', markersize=7, label='straight'),
+                   markeredgecolor='0.6', markersize=7, label='straight'),
             Line2D([], [], marker='s', linestyle='None', markerfacecolor='none',
-                   markeredgecolor='0.4', markersize=7, label='cross'),
+                   markeredgecolor='0.6', markersize=7, label='cross'),
         ]
         if show_fit:
-            handles.append(Line2D([], [], marker='o', linestyle='None', markerfacecolor='0.4',
-                                   markeredgecolor='0.4', markersize=7, label='fit'))
+            handles.append(Line2D([], [], marker='o', linestyle='None', markerfacecolor='0.6',
+                                   markeredgecolor='0.6', markersize=7, label='fit'))
         ax.legend(handles=handles, fontsize=7, loc='best', framealpha=0.7)
 
     def plotscatter(self):
@@ -1640,12 +1654,16 @@ class MainWindow(QMainWindow):
 
         self.scatterplots[0, 0].canvas.ax1.set_xlabel('Re(V1)')
         self.scatterplots[0, 0].canvas.ax1.set_ylabel('Im(V1)')
+        self.scatterplots[0, 0].canvas.ax1.set_title('V1 ellipse')
         self.scatterplots[0, 1].canvas.ax1.set_xlabel('Re(V3)')
         self.scatterplots[0, 1].canvas.ax1.set_ylabel('Im(V3)')
+        self.scatterplots[0, 1].canvas.ax1.set_title('V3')
         self.scatterplots[1, 0].canvas.ax1.set_xlabel('Re(eta1)')
         self.scatterplots[1, 0].canvas.ax1.set_ylabel('Im(eta1)')
+        self.scatterplots[1, 0].canvas.ax1.set_title("eta1 = V1'/V2'")
         self.scatterplots[1, 1].canvas.ax1.set_xlabel('Re(eta3)')
         self.scatterplots[1, 1].canvas.ax1.set_ylabel('Im(eta3)')
+        self.scatterplots[1, 1].canvas.ax1.set_title("eta3 = V3'/V2'")
 
         # Raw points always come from the live per-point accumulator. It holds
         # exactly the most recently collected cycle's points whether that
@@ -1712,12 +1730,17 @@ class MainWindow(QMainWindow):
 
         self._clear_grid(self.resultplots)
 
-        self.resultplots[0, 0].canvas.ax1.plot(t, f,      'ko')
+        # 'wo' (not 'ko'): a black marker is invisible against the
+        # dark-theme axes background
+        self.resultplots[0, 0].canvas.ax1.plot(t, f,      'wo')
         self.resultplots[0, 0].canvas.ax1.set_ylabel('f / Hz')
+        self.resultplots[0, 0].canvas.ax1.set_title('fitted frequency')
         self.resultplots[1, 0].canvas.ax1.plot(t, alpha, 'b.', alpha=0.5)
         self.resultplots[1, 0].canvas.ax1.set_ylabel('alpha / ppm')
+        self.resultplots[1, 0].canvas.ax1.set_title('alpha')
         self.resultplots[1, 1].canvas.ax1.plot(t, beta,  'g.', alpha=0.5)
         self.resultplots[1, 1].canvas.ax1.set_ylabel('beta / ppm')
+        self.resultplots[1, 1].canvas.ax1.set_title('beta')
         if len(alpha) >= 7:
             # Savitzky-Golay: window = odd number, ~20% of data, min 7
             wlen = max(7, len(alpha) // 5)
@@ -1740,6 +1763,7 @@ class MainWindow(QMainWindow):
             self.resultplots[0, 1].canvas.ax1.set_yscale('log')
             self.resultplots[0, 1].canvas.ax1.set_xlabel('time / s')
             self.resultplots[0, 1].canvas.ax1.set_ylabel('rel. Allan dev. / ppm')
+            self.resultplots[0, 1].canvas.ax1.set_title('Allan deviation')
             self.resultplots[0, 1].canvas.ax1.legend()
 
         self._draw_grid(self.resultplots)
