@@ -1,0 +1,33 @@
+; Starting point for src/R2FLight.ini, which is NOT tracked in git (see
+; .gitignore) -- the program rewrites it every measurement cycle (V1
+; centers, moddepth, TZA gain, ...), so tracking the live file made every
+; run's git-dirty check report "uncommitted changes" regardless of whether
+; the code had actually changed.
+;
+; Copy this to R2FLight.ini on a fresh checkout/machine. Any key missing
+; from R2FLight.ini is auto-filled from R2FConfig.CFG.std (these same
+; values) and written back on first use, so this file only needs to be
+; reasonably sane, not exhaustively correct for your hardware.
+;
+; moddepth is a FRACTION of |V1| (not absolute volts) -- see R2FLight.pyw.
+[STD]
+tzagain = 4
+sampcount = 300000
+nhars = 9
+npts = 8
+modoff = 0
+fsig = 1591.511
+settle = 0.1
+saveraw = 0
+v2ang = 90.0
+v1amp_straight = 5.9
+v1ang_straight = 0.0
+v1amp_cross = 5.9
+v1ang_cross = 0.0
+autov1 = 0
+autotza = 1
+refpreset = 100 pF
+dutpreset = 1 MOhm
+v2ampstart = 5.0
+v1ampmax = 6.0
+moddepth = 0.001

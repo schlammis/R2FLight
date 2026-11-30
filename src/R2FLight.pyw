@@ -225,6 +225,13 @@ class MainWindow(QMainWindow):
     # well-centered (zero-straddling) ellipse before run*.dat/raw*.dat start
     # recording -- keeps the gain-hunting/servo burn-in out of the saved files
     _SETTLE_CYCLES_REQUIRED = 3
+    # how many consecutive cycles CHANGE A may hold TZA gain for a
+    # not-yet-centered V3 offset before giving up on it and falling back to
+    # the original shrink-or-hold logic -- ~5 min at ~30 s/cycle, long
+    # enough for "adjust V1" to null a real offset but short enough that a
+    # stuck offset (AUTOV1 off, bad connection) doesn't block gain for a
+    # whole run
+    _OFFSET_HOLD_MAX_CYCLES = 10
 
     # gain to start every program run at, regardless of what was left over
     # in the ini from the previous session -- the bridge needs to be roughly
@@ -287,6 +294,7 @@ class MainWindow(QMainWindow):
         self.mytextmaxlen = 1000
         self._pending_log_lines = []  # myprint() lines not yet written, if the .LOG file was locked
         self._settle_count = 0  # consecutive stable/well-centered cycles seen so far -- see _SETTLE_CYCLES_REQUIRED
+        self._offset_hold_count = 0  # consecutive CHANGE A hold cycles so far -- see _OFFSET_HOLD_MAX_CYCLES
         self._moddepth_floor = 0.0  # never auto-shrink MODDEPTH below this -- set at Start, see _on_start_clicked
         # "adjust V1" windowed-fit history: straight and cross are nulled
         # independently (each against its own V1 center), since they
@@ -790,6 +798,7 @@ class MainWindow(QMainWindow):
                     self.myprint(f'V3 (centered) amplitude < {self._TZA_AUTOSTEP_THRESHOLD:g} V on all '
                                   f'points -- auto-increasing TZA gain')
                     self._apply_tza_gain(tza_gain + 1)
+                    self._offset_hold_count = 0  # gain changed -- CHANGE A's hold no longer applies
                 else:
                     # Peak headroom check failed -- bumping gain now would
                     # push V3 over threshold. Only the fluctuating part of
@@ -816,32 +825,51 @@ class MainWindow(QMainWindow):
                     # gain instead and let "adjust V1" null the offset --
                     # only shrink when the offset is small and the
                     # *fluctuation* is actually what's blocking the step.
-                    if v3_offset * 10 > 0.5 * 0.8 * self._TZA_AUTOSTEP_THRESHOLD:
+                    # Only held for up to _OFFSET_HOLD_MAX_CYCLES, though:
+                    # if the offset never centers (AUTOV1 off, a bad
+                    # connection, ...) this would otherwise block gain for
+                    # the whole run with nothing but the log to show it --
+                    # past the limit, fall back to the original
+                    # shrink-or-hold logic below instead.
+                    offset_dominant = v3_offset * 10 > 0.5 * 0.8 * self._TZA_AUTOSTEP_THRESHOLD
+                    if offset_dominant:
+                        self._offset_hold_count += 1
+                    else:
+                        self._offset_hold_count = 0
+
+                    if offset_dominant and self._offset_hold_count <= self._OFFSET_HOLD_MAX_CYCLES:
                         self.myprint(f'V3 raw peak ({v3_peak:.4g} V) would exceed '
                                       f'{self._TZA_AUTOSTEP_THRESHOLD:g} V after the next gain step, but the '
                                       f'peak is mostly a not-yet-centered offset ({v3_offset:.4g} V) rather '
                                       f'than modulation depth -- holding TZA gain until it centers further, '
-                                      f'without shrinking MODDEPTH')
-                    elif headroom > 0 and v3_fluct_peak > 0.1 * v3_peak:
-                        k = min(headroom / v3_fluct_peak, 1.0)
-                        k = max(k, self._MODDEPTH_SHRINK_FLOOR)
-                        new_moddepth = max(moddepth_before * k, self._moddepth_floor)
-                        if new_moddepth < moddepth_before * 0.99:
-                            self.myprint(f'V3 raw peak ({v3_peak:.4g} V) would exceed '
-                                          f'{self._TZA_AUTOSTEP_THRESHOLD:g} V after the next gain step -- '
-                                          f'reducing modulation depth (major axis) from '
-                                          f'{moddepth_before*100:.4f}% to {new_moddepth*100:.4f}% of |V1| '
-                                          f'to allow a higher TZA gain next cycle')
-                            self._set_moddepth(new_moddepth)
-                        else:
-                            self.myprint(f'V3 raw peak ({v3_peak:.4g} V) would exceed '
-                                          f'{self._TZA_AUTOSTEP_THRESHOLD:g} V after the next gain step, but '
-                                          f'modulation depth is already at its floor '
-                                          f'({self._moddepth_floor*100:.4f}% of |V1|) -- holding TZA gain')
+                                      f'without shrinking MODDEPTH (cycle {self._offset_hold_count}/'
+                                      f'{self._OFFSET_HOLD_MAX_CYCLES})')
                     else:
-                        self.myprint(f'V3 fluctuation is small but its raw peak ({v3_peak:.4g} V, likely a '
-                                      f'not-yet-centered offset) would exceed {self._TZA_AUTOSTEP_THRESHOLD:g} V '
-                                      f'after the next gain step -- holding TZA gain until it centers further')
+                        if offset_dominant and self._offset_hold_count == self._OFFSET_HOLD_MAX_CYCLES + 1:
+                            self.myprint(f'WARNING: V3 offset ({v3_offset:.4g} V) has not centered after '
+                                          f'{self._OFFSET_HOLD_MAX_CYCLES} cycles (AUTOV1 is '
+                                          f'{"checked" if self.cbAutoV1.isChecked() else "unchecked"}) -- '
+                                          f'falling back to the previous shrink-or-hold behaviour')
+                        if headroom > 0 and v3_fluct_peak > 0.1 * v3_peak:
+                            k = min(headroom / v3_fluct_peak, 1.0)
+                            k = max(k, self._MODDEPTH_SHRINK_FLOOR)
+                            new_moddepth = max(moddepth_before * k, self._moddepth_floor)
+                            if new_moddepth < moddepth_before * 0.99:
+                                self.myprint(f'V3 raw peak ({v3_peak:.4g} V) would exceed '
+                                              f'{self._TZA_AUTOSTEP_THRESHOLD:g} V after the next gain step -- '
+                                              f'reducing modulation depth (major axis) from '
+                                              f'{moddepth_before*100:.4f}% to {new_moddepth*100:.4f}% of |V1| '
+                                              f'to allow a higher TZA gain next cycle')
+                                self._set_moddepth(new_moddepth)
+                            else:
+                                self.myprint(f'V3 raw peak ({v3_peak:.4g} V) would exceed '
+                                              f'{self._TZA_AUTOSTEP_THRESHOLD:g} V after the next gain step, but '
+                                              f'modulation depth is already at its floor '
+                                              f'({self._moddepth_floor*100:.4f}% of |V1|) -- holding TZA gain')
+                        else:
+                            self.myprint(f'V3 fluctuation is small but its raw peak ({v3_peak:.4g} V, likely a '
+                                          f'not-yet-centered offset) would exceed {self._TZA_AUTOSTEP_THRESHOLD:g} V '
+                                          f'after the next gain step -- holding TZA gain until it centers further')
 
         # Safety net: once TZA gain is maxed out, check whether the design
         # start value would fit now even though MODDEPTH was left below it
@@ -854,10 +882,20 @@ class MainWindow(QMainWindow):
         # threshold. Grows at most back to _MODDEPTH_START_FRAC, never
         # above it -- headroom above the design point is the SNR-growth
         # step's job (unchanged), not this one's.
+        #
+        # current (not just moddepth_before) must also still be below
+        # START: if the SNR-growth step earlier this same cycle already
+        # raised MODDEPTH (e.g. back up to/above the design value), this
+        # safety net must not immediately undo that by resetting it down
+        # to START. moddepth_before stays the basis for the projection,
+        # though -- v3_fluct_peak was measured at moddepth_before, not at
+        # whatever MODDEPTH is now.
+        current_moddepth = self.cfg.getfloatkey('MODDEPTH')
         if (self.cbAutoTZA.isChecked() and self.tza is not None
                 and self.cfg.getintkey('TZAGAIN') == tza_gain
                 and tza_gain == self._TZA_AUTOSTEP_MAXGAIN
-                and moddepth_before < 0.99 * self._MODDEPTH_START_FRAC):
+                and moddepth_before < 0.99 * self._MODDEPTH_START_FRAC
+                and current_moddepth < 0.99 * self._MODDEPTH_START_FRAC):
             scale = self._MODDEPTH_START_FRAC / moddepth_before
             projected_peak = abs(np.mean(v3)) + v3_fluct_peak * scale
             if projected_peak < 0.8 * self._TZA_AUTOSTEP_THRESHOLD:
@@ -1408,6 +1446,7 @@ class MainWindow(QMainWindow):
             return
         self.run_title = title.strip()
         self._settle_count = 0
+        self._offset_hold_count = 0
         # fresh windowed-fit history for the new run -- carrying over
         # points from whatever the bridge was doing before Start would mix
         # two different physical conditions into one fit
