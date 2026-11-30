@@ -204,7 +204,11 @@ class MainWindow(QMainWindow):
     _MODDEPTH_ABS_MIN = 0.1 * R2FConfig.CFG.std['MODDEPTH']
     # the design operating point -- what every run/loop member starts at
     # (see _on_start_clicked), regardless of headroom. Equal to the shipped
-    # default so a fresh ini needs no separate tuning.
+    # default so a fresh ini needs no separate tuning. onNewData's auto-TZA
+    # block only shrinks below this for a genuine fluctuation-headroom
+    # problem (not a transient offset -- see CHANGE A there), and has a
+    # safety net that restores back up to exactly this value once gain
+    # maxes out and the design dither would fit (CHANGE B).
     _MODDEPTH_START_FRAC = R2FConfig.CFG.std['MODDEPTH']
     # upper bound on MODDEPTH -- deliberately a separate constant from
     # _MODDEPTH_START_FRAC (they used to be the same value/variable, which
@@ -800,7 +804,25 @@ class MainWindow(QMainWindow):
                     # before.
                     v3_offset = abs(np.mean(v3))
                     headroom = 0.8 * self._TZA_AUTOSTEP_THRESHOLD / 10 - v3_offset
-                    if headroom > 0 and v3_fluct_peak > 0.1 * v3_peak:
+                    # If the offset alone already eats a large part of the
+                    # post-gain-step budget, shrinking MODDEPTH can't fix
+                    # that -- the offset doesn't scale with modulation
+                    # depth, so headroom computed from it is tiny/negative
+                    # regardless of MODDEPTH, and the shrink below would
+                    # just clip to _MODDEPTH_SHRINK_FLOOR for nothing (seen
+                    # 28 Nov: a 0.032 V peak at V4, mostly a 0.025 V
+                    # not-yet-nulled offset, halved MODDEPTH from 0.1% to
+                    # 0.05% and it stayed there for the whole run). Hold
+                    # gain instead and let "adjust V1" null the offset --
+                    # only shrink when the offset is small and the
+                    # *fluctuation* is actually what's blocking the step.
+                    if v3_offset * 10 > 0.5 * 0.8 * self._TZA_AUTOSTEP_THRESHOLD:
+                        self.myprint(f'V3 raw peak ({v3_peak:.4g} V) would exceed '
+                                      f'{self._TZA_AUTOSTEP_THRESHOLD:g} V after the next gain step, but the '
+                                      f'peak is mostly a not-yet-centered offset ({v3_offset:.4g} V) rather '
+                                      f'than modulation depth -- holding TZA gain until it centers further, '
+                                      f'without shrinking MODDEPTH')
+                    elif headroom > 0 and v3_fluct_peak > 0.1 * v3_peak:
                         k = min(headroom / v3_fluct_peak, 1.0)
                         k = max(k, self._MODDEPTH_SHRINK_FLOOR)
                         new_moddepth = max(moddepth_before * k, self._moddepth_floor)
@@ -820,6 +842,29 @@ class MainWindow(QMainWindow):
                         self.myprint(f'V3 fluctuation is small but its raw peak ({v3_peak:.4g} V, likely a '
                                       f'not-yet-centered offset) would exceed {self._TZA_AUTOSTEP_THRESHOLD:g} V '
                                       f'after the next gain step -- holding TZA gain until it centers further')
+
+        # Safety net: once TZA gain is maxed out, check whether the design
+        # start value would fit now even though MODDEPTH was left below it
+        # by an earlier cycle's headroom shrink (CHANGE A above keeps that
+        # from happening for a transient offset, but a real
+        # fluctuation-driven shrink at a lower gain can still leave
+        # MODDEPTH below the design point once gain later reaches max).
+        # Scales the measured fluctuation up by how much MODDEPTH would
+        # grow and only restores if the projected peak still clears
+        # threshold. Grows at most back to _MODDEPTH_START_FRAC, never
+        # above it -- headroom above the design point is the SNR-growth
+        # step's job (unchanged), not this one's.
+        if (self.cbAutoTZA.isChecked() and self.tza is not None
+                and self.cfg.getintkey('TZAGAIN') == tza_gain
+                and tza_gain == self._TZA_AUTOSTEP_MAXGAIN
+                and moddepth_before < 0.99 * self._MODDEPTH_START_FRAC):
+            scale = self._MODDEPTH_START_FRAC / moddepth_before
+            projected_peak = abs(np.mean(v3)) + v3_fluct_peak * scale
+            if projected_peak < 0.8 * self._TZA_AUTOSTEP_THRESHOLD:
+                self.myprint(f'MODDEPTH restored from {moddepth_before*100:.4f}% to the '
+                              f'{self._MODDEPTH_START_FRAC*100:.4f}% design start value '
+                              f'(projected V3 peak {projected_peak:.4g} V at the current gain)')
+                self._set_moddepth(self._MODDEPTH_START_FRAC)
 
         self.allData.add_point(line)
 
