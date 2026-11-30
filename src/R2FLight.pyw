@@ -21,10 +21,13 @@ from TZA import TZA
 import mystat
 
 from PyQt5.QtCore import (
+    Qt,
     QMutex,
     QThread,
     QTimer,
     pyqtSignal)
+
+from PyQt5.QtGui import QColor, QPalette
 
 from PyQt5.QtWidgets import (
     QApplication,
@@ -50,7 +53,38 @@ from PyQt5.QtWidgets import (
     QLineEdit,
     QComboBox,
     QInputDialog,
+    QStyleFactory,
 )
+
+
+def _apply_dark_theme(app):
+    """Dark palette for the whole Qt window (menus, tabs, buttons, spin
+    boxes, ...), matching the dark_background plot theme in mplwidget.py.
+    Native styles (e.g. 'windowsvista') mostly ignore QPalette, so switch to
+    the cross-platform 'Fusion' style first -- that's what actually respects
+    these colors."""
+    app.setStyle(QStyleFactory.create('Fusion'))
+    palette = QPalette()
+    palette.setColor(QPalette.Window, QColor(53, 53, 53))
+    palette.setColor(QPalette.WindowText, Qt.white)
+    palette.setColor(QPalette.Base, QColor(35, 35, 35))
+    palette.setColor(QPalette.AlternateBase, QColor(53, 53, 53))
+    palette.setColor(QPalette.ToolTipBase, Qt.white)
+    palette.setColor(QPalette.ToolTipText, Qt.white)
+    palette.setColor(QPalette.Text, Qt.white)
+    palette.setColor(QPalette.Button, QColor(53, 53, 53))
+    palette.setColor(QPalette.ButtonText, Qt.white)
+    palette.setColor(QPalette.BrightText, Qt.red)
+    palette.setColor(QPalette.Link, QColor(42, 130, 218))
+    palette.setColor(QPalette.Highlight, QColor(42, 130, 218))
+    palette.setColor(QPalette.HighlightedText, Qt.black)
+    # disabled widgets need their own, dimmer text color -- otherwise they'd
+    # inherit the bright QPalette.Text/WindowText/ButtonText above and no
+    # longer look disabled
+    palette.setColor(QPalette.Disabled, QPalette.WindowText, QColor(127, 127, 127))
+    palette.setColor(QPalette.Disabled, QPalette.Text, QColor(127, 127, 127))
+    palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(127, 127, 127))
+    app.setPalette(palette)
 
 
 def _git_version_info():
@@ -1986,6 +2020,7 @@ if __name__ == '__main__':
     myappid = 'r2fnw.measurement.app.1'
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
     app = QApplication(sys.argv)
+    _apply_dark_theme(app)
     sys.excepthook = excepthook
     window = MainWindow(mutex)
     window.showMaximized()
