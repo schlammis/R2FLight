@@ -202,13 +202,21 @@ class MainWindow(QMainWindow):
     # stuck at 0.00024 V -- 50x below the floor at the time -- produced a
     # degenerate, near-1D eta3 scatter and a wildly noisy fit)
     _MODDEPTH_ABS_MIN = 0.1 * R2FConfig.CFG.std['MODDEPTH']
-    # upper bound on MODDEPTH -- a single constant now that MODDEPTH is
-    # itself already normalized to V1's size, rather than the old two-tier
-    # ceiling that depended on how large V1 happened to be (see
-    # _moddepth_ceiling()). Equal to the shipped default: there's no
-    # headroom to grow the dither beyond the design point, only room to
-    # shrink for TZA/DVM headroom and grow back up to here.
-    _MODDEPTH_CEIL_FRAC = R2FConfig.CFG.std['MODDEPTH']
+    # the design operating point -- what every run/loop member starts at
+    # (see _on_start_clicked), regardless of headroom. Equal to the shipped
+    # default so a fresh ini needs no separate tuning.
+    _MODDEPTH_START_FRAC = R2FConfig.CFG.std['MODDEPTH']
+    # upper bound on MODDEPTH -- deliberately a separate constant from
+    # _MODDEPTH_START_FRAC (they used to be the same value/variable, which
+    # meant the only way to give the auto-grow-back logic more headroom was
+    # to also raise what every run starts at -- coupling two independent
+    # decisions together and making the starting dither depend on whatever
+    # the ceiling happened to be). Now the ceiling can sit above the design
+    # point, giving onNewData's SNR-growth step room to grow MODDEPTH back
+    # up past the design value after a shrink, while every run/loop member
+    # still starts at exactly _MODDEPTH_START_FRAC -- so loop members see
+    # identical starting dithers regardless of where the ceiling is set.
+    _MODDEPTH_CEIL_FRAC = 0.002
     # how many consecutive cycles must have a stable TZA gain and a
     # well-centered (zero-straddling) ellipse before run*.dat/raw*.dat start
     # recording -- keeps the gain-hunting/servo burn-in out of the saved files
@@ -1397,27 +1405,34 @@ class MainWindow(QMainWindow):
         self.myprint(banner)
 
         self._compute_balance_v1v2()
-        # Reset MODDEPTH to the ceiling, not whatever value persisted in the
-        # ini from a previous run -- same reasoning as why TZA gain always
-        # resets to _TZA_STARTUP_GAIN here rather than carrying over.
-        # Without this, MODDEPTH can get stuck well below where it could
-        # usefully be: confirmed 11/25 (back when MODDEPTH was still in
-        # absolute volts, so the ceiling varied by REF/DUT pairing) -- a run
-        # left MODDEPTH shrunk to its floor, then a later run started from
-        # that same stale, now-inappropriately-small value and stayed there
-        # for its full ~30 minute duration, since the SNR-growth safeguard
-        # below only grows MODDEPTH when the regression is actually
-        # noise-starved, which it wasn't (gain had room to compensate), so
-        # nothing ever pushed it back up on its own. _moddepth_floor (not
-        # _MODDEPTH_ABS_MIN) is skipped here: it's the shrink-for-headroom
-        # floor, not relevant until the TZA auto-step logic actually needs
-        # to shrink again.
-        ceiling = self._moddepth_ceiling()
+        # Reset MODDEPTH to the design start value, not whatever value
+        # persisted in the ini from a previous run -- same reasoning as why
+        # TZA gain always resets to _TZA_STARTUP_GAIN here rather than
+        # carrying over. Without this, MODDEPTH can get stuck well below
+        # where it could usefully be: confirmed 11/25 (back when MODDEPTH
+        # was still in absolute volts, so the ceiling varied by REF/DUT
+        # pairing) -- a run left MODDEPTH shrunk to its floor, then a later
+        # run started from that same stale, now-inappropriately-small value
+        # and stayed there for its full ~30 minute duration, since the
+        # SNR-growth safeguard below only grows MODDEPTH when the
+        # regression is actually noise-starved, which it wasn't (gain had
+        # room to compensate), so nothing ever pushed it back up on its
+        # own. _moddepth_floor (not _MODDEPTH_ABS_MIN) is skipped here:
+        # it's the shrink-for-headroom floor, not relevant until the TZA
+        # auto-step logic actually needs to shrink again.
+        #
+        # Deliberately _MODDEPTH_START_FRAC here, not _moddepth_ceiling():
+        # every run/loop member starts at the same fixed design point so
+        # dithers are comparable across a loop, and only shrinks from there
+        # if V3 headroom actually requires it this run -- whether a given
+        # run needed to shrink (or how far) no longer depends on, or feeds
+        # back into, what the *next* run starts at.
+        start = self._MODDEPTH_START_FRAC
         old_moddepth = self.cfg.getfloatkey('MODDEPTH')
-        if abs(old_moddepth - ceiling) > 1e-6:
-            self.myprint(f'MODDEPTH reset from {old_moddepth*100:.4f}% to the {ceiling*100:.4f}% '
-                         f'ceiling (fraction of |V1|)')
-            self._set_moddepth(ceiling)
+        if abs(old_moddepth - start) > 1e-6:
+            self.myprint(f'MODDEPTH reset from {old_moddepth*100:.4f}% to the {start*100:.4f}% '
+                         f'design start value (fraction of |V1|)')
+            self._set_moddepth(start)
         self._create_run_files()
         self.buStart.setEnabled(False)
         self.buStop.setEnabled(True)

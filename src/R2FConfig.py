@@ -32,7 +32,7 @@ class CFG:
             # used the same *fraction* now, instead of landing at different
             # fractions of V1 purely because they hit the same absolute-volts
             # floor/ceiling at different V1 sizes).
-            'MODDEPTH': 0.002}
+            'MODDEPTH': 0.001}
 
     def __init__(self):
         self.fname = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'R2FLight.ini')
