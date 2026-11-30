@@ -430,6 +430,8 @@ class MainWindow(QMainWindow):
         self.buStop  = QPushButton("Stop")
         self.buStop.setEnabled(False)
 
+        self.buSync = QPushButton("Sync")
+
         self.buPause = QPushButton("Pause")
         self.buPause.setCheckable(True)
         self.buPause.setEnabled(False)
@@ -439,6 +441,7 @@ class MainWindow(QMainWindow):
         vlayout.addWidget(self.buQuit)
         vlayout.addWidget(self.buStart)
         vlayout.addWidget(self.buStop)
+        vlayout.addWidget(self.buSync)
         vlayout.addWidget(self.buPause)
         vlayout.addWidget(self.buReset)
         vlayout.addWidget(self.bufp)
@@ -545,6 +548,7 @@ class MainWindow(QMainWindow):
         self.buQuit.clicked.connect(self.finishUp)
         self.buStart.clicked.connect(self._on_start_clicked)
         self.buStop.clicked.connect(self._on_stop_clicked)
+        self.buSync.clicked.connect(self._on_sync_clicked)
         self.buPause.toggled.connect(self._on_pause_toggled)
         self.buReset.clicked.connect(self._on_reset_clicked)
         self.bufp.clicked.connect(self.fp)
@@ -1527,6 +1531,18 @@ class MainWindow(QMainWindow):
                      f'raw: {os.path.join(self.yyyymmdir, self.rawfn)}')
         self.statusBar.showMessage('Measurement running')
         self.goagain()
+
+    def _on_sync_clicked(self):
+        """Launch the configured sync script (SYNCSCRIPTDIR/SYNCSCRIPTNAME in
+        the ini) via wscript.exe, without blocking the GUI on it."""
+        script_dir = self.cfg.getstrkey('SYNCSCRIPTDIR')
+        script_name = self.cfg.getstrkey('SYNCSCRIPTNAME')
+        path = os.path.join(script_dir, script_name)
+        try:
+            subprocess.Popen(['wscript.exe', path], shell=False)
+            self.myprint(f'Sync: launched {path}')
+        except OSError as e:
+            self.myprint(f'Sync: failed to launch {path} ({e})')
 
     def _on_stop_clicked(self):
         if not self._armed:

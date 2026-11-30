@@ -31,3 +31,7 @@ dutpreset = 1 MOhm
 v2ampstart = 5.0
 v1ampmax = 6.0
 moddepth = 0.001
+; script the "Sync" button runs (via wscript.exe) -- point these at your
+; own machine's script
+syncscriptdir = C:\myscript
+syncscriptname = robo_me.vbs

@@ -32,7 +32,12 @@ class CFG:
             # used the same *fraction* now, instead of landing at different
             # fractions of V1 purely because they hit the same absolute-volts
             # floor/ceiling at different V1 sizes).
-            'MODDEPTH': 0.001}
+            'MODDEPTH': 0.001,
+            # the "Sync" button runs SYNCSCRIPTNAME out of SYNCSCRIPTDIR --
+            # kept in the ini (not hardcoded) so a different machine/user
+            # can point it at their own script without a code change
+            'SYNCSCRIPTDIR': r'C:\myscript',
+            'SYNCSCRIPTNAME': 'robo_me.vbs'}
 
     def __init__(self):
         self.fname = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'R2FLight.ini')
