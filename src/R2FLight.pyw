@@ -10,7 +10,7 @@ import pyvisa
 
 import mplwidget
 import numpy as np
-from matplotlib.colors import to_rgb
+from matplotlib.colors import to_rgb, LinearSegmentedColormap
 from matplotlib.lines import Line2D
 import spectral3
 from Meas3 import Meas
@@ -55,6 +55,10 @@ from PyQt5.QtWidgets import (
     QInputDialog,
     QStyleFactory,
 )
+
+# v1fit tab's "observed V1" scatter: dark red (oldest) -> white (most recent),
+# so the order the points were collected in is visible at a glance
+_V1_HISTORY_CMAP = LinearSegmentedColormap.from_list('v1_history_age', ['darkred', 'white'])
 
 
 def _apply_dark_theme(app):
@@ -2016,7 +2020,10 @@ class MainWindow(QMainWindow):
             ax.contourf(XX, YY, mag, levels=20, cmap='viridis')
             self._draw_null_line(ax, re_coeffs, xlim, 'white', 'Re(eta3)=0')
             self._draw_null_line(ax, im_coeffs, xlim, '0.3', 'Im(eta3)=0')
-            ax.plot(xs, ys, 'o', color='tab:red', label='observed V1')
+            # color encodes collection order (dark red = oldest, white = most
+            # recent) so a trend/drift in the history is visible at a glance
+            ax.scatter(xs, ys, c=np.arange(len(xs)), cmap=_V1_HISTORY_CMAP,
+                       edgecolors='black', linewidths=0.4, label='observed V1')
             ax.plot([xt], [yt], '*', color='tab:orange', markersize=12, label='solved null')
             ax.set_xlim(xlim)
             ax.set_ylim(ylim)
