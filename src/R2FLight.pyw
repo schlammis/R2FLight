@@ -558,6 +558,27 @@ class MainWindow(QMainWindow):
         self.cbAutoV1.toggled.connect(self._on_autov1_toggled)
         self.cbAutoTZA.toggled.connect(self._on_autotza_toggled)
 
+        # keep-awake: an unattended overnight/multi-day run tripping the
+        # screensaver or lock screen is a real failure mode. Runs
+        # regardless of measurement state (idle at the config tab for a
+        # while before Start is just as much at risk) -- see
+        # _send_keepawake_keystroke.
+        self._keepawake_timer = QTimer(self)
+        self._keepawake_timer.setInterval(2 * 60 * 1000)
+        self._keepawake_timer.timeout.connect(self._send_keepawake_keystroke)
+        self._keepawake_timer.start()
+
+    def _send_keepawake_keystroke(self):
+        """Taps F15 (press+release) to reset Windows' idle timer, so it
+        doesn't trip the screensaver/lock screen -- see the QTimer set up
+        at the end of __init__. F15 (VK 0x7E) is unused by Windows and
+        essentially every app, so this can't land as a real keystroke
+        anywhere else, unlike e.g. shift or a mouse jiggle."""
+        VK_F15 = 0x7E
+        KEYEVENTF_KEYUP = 0x0002
+        ctypes.windll.user32.keybd_event(VK_F15, 0, 0, 0)
+        ctypes.windll.user32.keybd_event(VK_F15, 0, KEYEVENTF_KEYUP, 0)
+
     def _update_freq_label(self):
         self.laf.setText(f'{self.fsig:8.5f} Hz')
         self.cfg.setfloatkey('FSIG', self.fsig)
