@@ -354,7 +354,12 @@ class ComplexEllipse:
         minor = min(axis1, axis2)
         # Rotation angle
         theta = 0.5 * np.arctan2(B, A - C_coeff)
-        phi = np.arctan2(y-cy,x-cx)
+        # NOTE: must use the normalized xn,yn here, not the raw x,y -- cx,cy
+        # and the algebraic coefficients A..F were all fit in the
+        # normalized ((x-mx)/scale) frame used to build D above, and the
+        # residual1/residual2 test below assumes test1_x/test1_y are in
+        # that same frame
+        phi = np.arctan2(yn-cy,xn-cx)
         x_unrotated = major * np.cos(phi)
         y_unrotated = minor * np.sin(phi)
         test1_x = x_unrotated * np.cos(theta) - y_unrotated * np.sin(theta) + cx

@@ -697,6 +697,17 @@ class MainWindow(QMainWindow):
     def onNewData(self, MyData: CustomData.NPoints):
         self.rData = MyData
         self._fit_is_current = True
+        if not self.rData.goodData:
+            # _calc_no_modulation's degenerate case: "modulation off" and V3
+            # showed no fluctuation to estimate gain from, so Res['Z'] and
+            # everything derived from it (mratio1, R, alpha/beta, ...) is
+            # NaN. Recording or displaying that would silently put garbage
+            # in run*.dat and the result labels -- skip this cycle entirely.
+            # goagain() still starts the next cycle regardless (it's driven
+            # by the worker thread's finished signal, not by this method).
+            self.myprint('WARNING: this cycle produced no usable result (modulation off, and '
+                         'V3 showed no fluctuation to estimate gain from) -- skipping it')
+            return
         prefactor, alpha_ppm, beta_ppm = self._ratio_prefactor_and_deviation(self.rData.Res["Z"])
         line = [self.rData.Res["ts"], self.rData.Res["fsig_fit"],
                 np.real(self.rData.Res["mratio1"]), np.imag(self.rData.Res["mratio1"]),
@@ -1496,7 +1507,7 @@ class MainWindow(QMainWindow):
         # MODDEPTH stuck at ~50x below its floor (back when MODDEPTH was
         # still in absolute volts) with no way to recover without noticing
         # and manually overriding it.
-        # (MODDEPTH itself is fully reset to the current ceiling further
+        # (MODDEPTH itself is fully reset to _MODDEPTH_START_FRAC further
         # below, once V1's amplitude for this run is known -- see
         # _compute_balance_v1v2 and the MODDEPTH reset right after it.)
         self._moddepth_floor = self._MODDEPTH_ABS_MIN
@@ -1908,7 +1919,9 @@ class MainWindow(QMainWindow):
         self.resultplots[1, 0].canvas.ax1.plot(t, alpha, 'b.', alpha=0.5)
         self.resultplots[1, 0].canvas.ax1.set_ylabel('alpha / ppm')
         self.resultplots[1, 0].canvas.ax1.set_title('alpha')
-        self.resultplots[1, 1].canvas.ax1.plot(t, beta,  'g.', alpha=0.5)
+        # matplotlib's plain 'g' is a dark green, hard to see against the
+        # dark-theme black background -- 'lime' is a bright green instead
+        self.resultplots[1, 1].canvas.ax1.plot(t, beta, '.', color='lime', alpha=0.5)
         self.resultplots[1, 1].canvas.ax1.set_ylabel('beta / ppm')
         self.resultplots[1, 1].canvas.ax1.set_title('beta')
         if len(alpha) >= 7:
@@ -1928,7 +1941,7 @@ class MainWindow(QMainWindow):
             s_a, ad_a, err_a = mystat.AllanDeviation(alpha)
             s_b, ad_b, err_b = mystat.AllanDeviation(beta)
             self.resultplots[0, 1].canvas.ax1.errorbar(s_a, ad_a, err_a, fmt='bo', label='alpha')
-            self.resultplots[0, 1].canvas.ax1.errorbar(s_b, ad_b, err_b, fmt='go', label='beta')
+            self.resultplots[0, 1].canvas.ax1.errorbar(s_b, ad_b, err_b, fmt='o', color='lime', label='beta')
             self.resultplots[0, 1].canvas.ax1.set_xscale('log')
             self.resultplots[0, 1].canvas.ax1.set_yscale('log')
             self.resultplots[0, 1].canvas.ax1.set_xlabel('time / s')

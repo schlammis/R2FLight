@@ -170,11 +170,15 @@ class NPoints:
         self.eta3B = self.raw8B[:,2]/self.raw8B[:,1]
 
     def calc(self):
+        # Default to good; _calc_no_modulation sets this False itself on
+        # its degenerate (no signal variation) path -- don't clobber that
+        # by setting it back to True afterward (see onNewData's goodData
+        # check, the only reader of this flag).
+        self.setGoodFlag()
         if self.cfg.modulation:
             self._calc_with_modulation()
         else:
             self._calc_no_modulation()
-        self.setGoodFlag()
 
     def _set_impedance_results(self, Z):
         """DUT modeled as R parallel with a parasitic C_p:
